@@ -25,6 +25,13 @@ type ListenJobParamsDTO<MessageType> = {
 export type ListenParamsDTO<MessageType> = {
   queueName: string;
   workers: number;
+  /**
+   * Max jobs held in memory per worker on top of the one being processed.
+   * Acts as backpressure: once every worker's queue is full the listener stops
+   * pulling messages from Redis instead of buffering them in the process.
+   * Defaults to 1.
+   */
+  maxQueuedJobsPerWorker?: number;
   emptyQueueTimeoutMilliseconds: number;
   queueListenDebounceMilliseconds?: number;
   messageTimeoutMilliseconds: number;
