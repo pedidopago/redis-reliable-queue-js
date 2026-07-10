@@ -100,14 +100,19 @@ export class ReliableQueue {
   ): AsyncGenerator<PopMessageResponseDTO> {
     const { queueName } = params;
 
-    const nowInMilliseconds = new Date().getTime();
-    const expireTimeMs = nowInMilliseconds + params.messageTimeoutMilliseconds;
-    const expireTime = expireTimeMs.toFixed();
-    const queueListenDebounceMilliseconds =
-      params.queueListenDebounceMilliseconds || 10;
     const ackList = params.queueName + this.#ackSuffix;
 
     while (true) {
+      // These timestamps MUST be recomputed on every iteration. If hoisted out
+      // of the loop they freeze at process start, so `now` never advances and
+      // the message-timeout window never moves — which makes the Lua ACK
+      // recovery treat in-flight messages as perpetually (un)expired and
+      // reprocess them, snowballing the memory pressure above.
+      const nowInMilliseconds = new Date().getTime();
+      const expireTime = (
+        nowInMilliseconds + params.messageTimeoutMilliseconds
+      ).toFixed();
+
       const cli = await this.redisCliRef();
       const popCommand = this.config.leftPush ? "rpop" : "lpop";
       const ackListExpireTime = this.#listExpirationInMinutes.toString();
@@ -201,6 +206,7 @@ export class ReliableQueue {
     const cluster = new ReliableQueueCluster({
       clusterId: params.queueName,
       maxWorkers: params.workers,
+      maxQueuedJobsPerWorker: params.maxQueuedJobsPerWorker,
     });
 
     logger(`Starting ${params.workers} workers for ${params.queueName}`);
