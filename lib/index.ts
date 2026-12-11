@@ -14,6 +14,13 @@ import {
 
 export { JobTimeoutError } from "./listener";
 
+const restoreAck = `
+  if redis.call("LINDEX", KEYS[2], ARGV[1]) == ARGV[2] then
+    redis.call(ARGV[3], KEYS[1], ARGV[4])
+    redis.call("LREM", KEYS[2], 1, ARGV[2])
+  end
+`;
+
 export class ReliableQueue {
   #redisCli?: RedisClientType<any, any, any>;
   #redisConnecting?: Promise<unknown>;
@@ -115,17 +122,10 @@ export class ReliableQueue {
       const message = item.slice(splitIndex + 1);
       const pushCommand = this.config.leftPush ? "rPush" : "lPush";
 
-      try {
-        await cli[pushCommand](queueName, message);
-        await cli.lRem(ackList, 1, item);
-      } catch (error) {
-        // A disconnected client cannot tell whether the push took effect.
-        // Resume polling and let Lua recover any ACKs left in the list.
-        const context = `Initial ACK recovery interrupted for queue "${queueName}"`;
-        logger(context, error instanceof Error ? error.message : String(error));
-        console.error(context, error);
-        return;
-      }
+      await cli.eval(restoreAck, {
+        keys: [queueName, ackList],
+        arguments: [i.toString(), item, pushCommand, message],
+      });
     }
   }
 
@@ -300,10 +300,21 @@ export class ReliableQueue {
   async close() {
     this.#closed = true;
     for (const listener of this.#listeners.values()) listener.stop();
-    const connecting = this.#redisConnecting;
-    await this.disconnectRedis();
-    await connecting?.catch(() => {
-      // Connection failures during shutdown were already emitted by Redis.
+    const cli = this.#redisCli;
+    if (!cli?.isOpen) return;
+    if (this.#redisSocketConnected) return this.disconnectRedis();
+
+    // A socket can still be opening through node-redis automatic reconnect,
+    // which has no public promise. Wait for it to close or fail to connect.
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        cli.off("end", finish).off("error", onError);
+        resolve();
+      };
+      const onError = () => {
+        if (!cli.isOpen) finish();
+      };
+      cli.once("end", finish).on("error", onError);
     });
   }
 

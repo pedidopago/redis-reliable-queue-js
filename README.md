@@ -59,8 +59,10 @@ await finalizemsg(); // you must run this after you did something with msg succe
   cancellation. The Redis visibility window starts at pop time, so a message
   may become eligible for redelivery before the job deadline.
   If the error handler or ACK remains pending, the worker is released after a
-  one-second cleanup window. A timed-out job that ignores its signal can keep
-  running while a later job with the same mutex key begins.
+  one-second cleanup window. The mutex ordering guarantee applies until the
+  job times out. A timed-out job that ignores its signal can overlap with a
+  later job using the same mutex key. Set the job timeout to `0` when strict
+  ordering must hold until each handler finishes.
 - `metrics().queues` includes `lastPopAt` (epoch milliseconds of the last
   successful Redis pop, even on an empty queue), `listenerAlive` (whether the
   listener is running outside restart backoff), and `restarts` (the number of
