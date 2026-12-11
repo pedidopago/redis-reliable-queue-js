@@ -19,7 +19,7 @@
   },
   "homepage": "https://github.com/pedidopago/redis-reliable-queue-js#readme",
   "dependencies": {
-    "redis": "^4.6.4"
+    "redis": "^4.7.0"
   },
   "publishConfig": {
     "@pedidopago:registry": "https://npm.pkg.github.com/"

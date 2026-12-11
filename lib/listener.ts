@@ -95,7 +95,7 @@ export class ReliableQueueListener<MessageType> {
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      const deadline = performance.now() + timeoutMs;
+      const deadline = Date.now() + timeoutMs;
       const expire = () => {
         const error = new JobTimeoutError(queueName, timeoutMs);
         reject(error);
@@ -103,7 +103,7 @@ export class ReliableQueueListener<MessageType> {
       };
       // Node clamps timer delays above a signed 32-bit integer to 1 ms.
       const schedule = () => {
-        const remaining = deadline - performance.now();
+        const remaining = deadline - Date.now();
         const maxDelay = 2_147_483_647;
         timer = setTimeout(
           remaining > maxDelay ? schedule : expire,
