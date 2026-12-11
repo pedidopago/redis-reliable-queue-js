@@ -44,6 +44,39 @@ await finalizemsg(); // you must run this after you did something with msg succe
 // again once you instantiate rq.listen("id") after a restart
 ```
 
+## Changelog
+
+### 2.5.0
+
+- Listeners resume automatically after consumption fails. The retry delay grows
+  from 1 to 30 seconds and resets after a successful poll. Call `await rq.close()`
+  to stop polling and cancel pending restarts.
+- A running job times out after `jobTimeoutMilliseconds`, which defaults to
+  `messageTimeoutMilliseconds`. Set it to `0` to disable the job timeout and
+  keep Redis visibility-timeout redelivery. On timeout, the library aborts the
+  job's `signal`, reports a `JobTimeoutError` to `errorHandler`, then attempts
+  ACK and releases the worker. Pass `signal` to abort-aware I/O for cooperative
+  cancellation. The Redis visibility window starts at pop time, so a message
+  may become eligible for redelivery before the job deadline.
+- `metrics().queues` includes `lastPopAt` (epoch milliseconds of the last
+  successful Redis pop, even on an empty queue), `listenerAlive` (whether the
+  listener is running outside restart backoff), and `restarts` (the number of
+  restarts). `lastPopAt` is absent until the first successful poll.
+
+For a liveness check, set a deadline for collecting Redis metrics and allow a
+grace period on startup. Choose a threshold that accounts for the empty poll
+interval, expected processing delays and the restart backoff.
+
+```typescript
+const { queues } = await rq.metrics();
+const staleQueues = queues.filter(
+  ({ listenerAlive, lastPopAt }) =>
+    listenerAlive !== true ||
+    lastPopAt === undefined ||
+    Date.now() - lastPopAt > 60_000
+);
+```
+
 ## Test
 
 Setup the ".env" (optional):

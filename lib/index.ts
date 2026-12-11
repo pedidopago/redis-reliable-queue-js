@@ -12,8 +12,12 @@ import {
   PushMessageParamsDTO,
 } from "./types";
 
+export { JobTimeoutError } from "./listener";
+
 export class ReliableQueue {
-  #redisCli!: RedisClientType<any, any, any>;
+  #redisCli?: RedisClientType<any, any, any>;
+  #redisConnecting?: Promise<unknown>;
+  #closed = false;
   #ackSuffix = "-ack";
   #listeners: Map<string, ReliableQueueListener<any>> = new Map<
     string,
@@ -21,9 +25,27 @@ export class ReliableQueue {
   >();
   #listExpirationInMinutes: number;
 
-  private async redisCliRef(): Promise<RedisClientType<any, any, any>> {
-    if (this.#redisCli) return this.#redisCli;
+  private async redisCliRef(
+    reconnect = false
+  ): Promise<RedisClientType<any, any, any>> {
+    if (this.#closed) throw new Error("ReliableQueue is closed");
 
+    const existing = this.#redisCli;
+    if (existing && (!reconnect || existing.isOpen || this.#redisConnecting)) {
+      await this.#redisConnecting;
+      return existing;
+    }
+
+    const cli = existing ?? this.createRedisClient();
+    this.#redisCli = cli;
+    this.#redisConnecting = cli.connect().finally(() => {
+      this.#redisConnecting = undefined;
+    });
+    await this.#redisConnecting;
+    return cli;
+  }
+
+  private createRedisClient() {
     const cli = createClient({
       url: this.config.url,
       password: this.config.password,
@@ -60,10 +82,6 @@ export class ReliableQueue {
       logger("Redis closed");
     });
 
-    await cli.connect();
-
-    this.#redisCli = cli;
-
     return cli;
   }
 
@@ -96,13 +114,17 @@ export class ReliableQueue {
   }
 
   private async *popMessage(
-    params: ListenParamsDTO<any>
+    params: ListenParamsDTO<any>,
+    signal: AbortSignal
   ): AsyncGenerator<PopMessageResponseDTO> {
     const { queueName } = params;
 
     const ackList = params.queueName + this.#ackSuffix;
 
-    while (true) {
+    const cli = await this.redisCliRef(true);
+    while (!signal.aborted) {
+      if (!cli.isReady) throw new Error("Redis client is not ready");
+
       // These timestamps MUST be recomputed on every iteration. If hoisted out
       // of the loop they freeze at process start, so `now` never advances and
       // the message-timeout window never moves — which makes the Lua ACK
@@ -113,7 +135,6 @@ export class ReliableQueue {
         nowInMilliseconds + params.messageTimeoutMilliseconds
       ).toFixed();
 
-      const cli = await this.redisCliRef();
       const popCommand = this.config.leftPush ? "rpop" : "lpop";
       const ackListExpireTime = this.#listExpirationInMinutes.toString();
 
@@ -156,7 +177,7 @@ export class ReliableQueue {
 
     const metrics: MetricsDTO = {
       redis: {
-        connected: this.#redisCli.isOpen,
+        connected: cli.isOpen,
       },
       queues: [],
     };
@@ -175,6 +196,7 @@ export class ReliableQueue {
         workersRunning: runningWorkers.length,
         workersLength: workers.length,
         waitingAck,
+        ...listener.health,
       });
     }
 
@@ -197,6 +219,7 @@ export class ReliableQueue {
   }
 
   listen<MessageType>(params: ListenParamsDTO<MessageType>): void {
+    if (this.#closed) throw new Error("ReliableQueue is closed");
     if (this.#listeners.has(params.queueName)) {
       throw new Error(`Already listening ${params.queueName}`);
     }
@@ -215,7 +238,7 @@ export class ReliableQueue {
     const listener = new ReliableQueueListener<MessageType>({
       cluster,
       config: params,
-      messagePopper: this.popMessage(params),
+      messagePopper: (signal) => this.popMessage(params, signal),
       onInit: async () => {
         logger(`Listener initialized for ${params.queueName}`);
         await this.moveAckToPrimaryQueue(params.queueName);
@@ -231,7 +254,9 @@ export class ReliableQueue {
 
     logger(`Listening ${params.queueName}`);
 
-    listener.listen();
+    void listener.listen().catch((error) => {
+      listener.logError("Listener supervisor failed", error);
+    });
   }
 
   async getLock(params: { key: string; expireTimeSeconds: number }) {
@@ -257,7 +282,8 @@ export class ReliableQueue {
   }
 
   async close() {
-    const cli = await this.redisCliRef();
-    await cli.disconnect();
+    this.#closed = true;
+    for (const listener of this.#listeners.values()) listener.stop();
+    if (this.#redisCli?.isOpen) await this.#redisCli.disconnect();
   }
 }

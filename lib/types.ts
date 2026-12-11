@@ -18,8 +18,9 @@ export type PopMessageResponseDTO = {
   isEmpty: boolean;
 };
 
-type ListenJobParamsDTO<MessageType> = {
+export type ListenJobParamsDTO<MessageType> = {
   message: MessageType;
+  signal: AbortSignal;
 };
 
 export type ListenParamsDTO<MessageType> = {
@@ -35,6 +36,8 @@ export type ListenParamsDTO<MessageType> = {
   emptyQueueTimeoutMilliseconds: number;
   queueListenDebounceMilliseconds?: number;
   messageTimeoutMilliseconds: number;
+  /** Defaults to messageTimeoutMilliseconds. Use 0 to disable. */
+  jobTimeoutMilliseconds?: number;
   job: (params: ListenJobParamsDTO<MessageType>) => Promise<void>;
   errorHandler: (error: Error, message: string) => Promise<void>;
   transform?: (message: string) => Promise<MessageType>;
@@ -50,6 +53,11 @@ export type MetricsQueueDTO = {
   workersRunning: number;
   workersLength: number;
   waitingAck: number;
+  /** Epoch milliseconds of the last successful pop, including empty polls. */
+  lastPopAt?: number;
+  /** True while the listener is running outside restart backoff. */
+  listenerAlive?: boolean;
+  restarts?: number;
 };
 
 export type MetricsDTO = {
