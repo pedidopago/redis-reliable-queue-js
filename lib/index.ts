@@ -24,7 +24,6 @@ const restoreAck = `
 export class ReliableQueue {
   #redisCli?: RedisClientType<any, any, any>;
   #redisConnecting?: Promise<unknown>;
-  #redisSocketConnected = false;
   #closed = false;
   #ackSuffix = "-ack";
   #listeners: Map<string, ReliableQueueListener<any>> = new Map<
@@ -33,13 +32,11 @@ export class ReliableQueue {
   >();
   #listExpirationInMinutes: number;
 
-  private async redisCliRef(
-    reconnect = false
-  ): Promise<RedisClientType<any, any, any>> {
+  private async redisCliRef(): Promise<RedisClientType<any, any, any>> {
     if (this.#closed) throw new Error("ReliableQueue is closed");
 
     const cli = this.#redisCli ?? this.createRedisClient();
-    if (!this.#redisCli || (reconnect && !cli.isOpen && !this.#redisConnecting)) {
+    if (!this.#redisCli) {
       this.#redisCli = cli;
       this.#redisConnecting = cli.connect().finally(() => {
         this.#redisConnecting = undefined;
@@ -65,14 +62,7 @@ export class ReliableQueue {
     });
 
     cli.on("connect", () => {
-      this.#redisSocketConnected = true;
       logger("Redis connecting");
-      if (this.#closed) {
-        // node-redis cannot disconnect a socket until it has registered it.
-        void Promise.resolve()
-          .then(() => this.disconnectRedis())
-          .catch((error) => console.error("Redis disconnect failed", error));
-      }
     });
 
     cli.on("error", (err) => {
@@ -84,12 +74,10 @@ export class ReliableQueue {
     });
 
     cli.on("end", () => {
-      this.#redisSocketConnected = false;
       logger("Redis disconnected");
     });
 
     cli.on("reconnecting", () => {
-      this.#redisSocketConnected = false;
       logger("Redis reconnecting");
     });
 
@@ -107,7 +95,7 @@ export class ReliableQueue {
   }
 
   private async moveAckToPrimaryQueue(queueName: string) {
-    const cli = await this.redisCliRef(true);
+    const cli = await this.redisCliRef();
     const ackList = queueName + this.#ackSuffix;
 
     const length = await cli.lLen(ackList);
@@ -137,7 +125,7 @@ export class ReliableQueue {
 
     const ackList = params.queueName + this.#ackSuffix;
 
-    const cli = await this.redisCliRef(true);
+    const cli = await this.redisCliRef();
     while (!signal.aborted) {
       if (!cli.isReady) throw new Error("Redis client is not ready");
 
@@ -300,27 +288,6 @@ export class ReliableQueue {
   async close() {
     this.#closed = true;
     for (const listener of this.#listeners.values()) listener.stop();
-    const cli = this.#redisCli;
-    if (!cli?.isOpen) return;
-    if (this.#redisSocketConnected) return this.disconnectRedis();
-
-    // A socket can still be opening through node-redis automatic reconnect,
-    // which has no public promise. Wait for it to close or fail to connect.
-    await new Promise<void>((resolve) => {
-      const finish = () => {
-        cli.off("end", finish).off("error", onError);
-        resolve();
-      };
-      const onError = () => {
-        if (!cli.isOpen) finish();
-      };
-      cli.once("end", finish).on("error", onError);
-    });
-  }
-
-  private async disconnectRedis() {
-    if (this.#redisSocketConnected && this.#redisCli?.isOpen) {
-      await this.#redisCli.disconnect();
-    }
+    if (this.#redisCli?.isOpen) await this.#redisCli.disconnect();
   }
 }

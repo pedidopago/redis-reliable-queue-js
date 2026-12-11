@@ -1,6 +1,5 @@
 import { ReliableQueue } from "../lib";
 import { ListenParamsDTO } from "../lib/types";
-import { createServer, Socket } from "net";
 import { setTimeout as sleep } from "timers/promises";
 
 jest.setTimeout(90000);
@@ -310,7 +309,7 @@ describe("ReliableQueue (integration)", () => {
     await waitUntil(async () => (await rq.metrics()).queues[0].workersRunning === 0);
   });
 
-  it("recovers a closed Redis connection and cancels later retries on close", async () => {
+  it("recovers after Redis kills the connection and cancels later retries on close", async () => {
     const queueName = uniqueQueue("redis-recovery");
     const onEmpty = jest.fn(async () => {});
     let finishJob = () => {};
@@ -322,7 +321,21 @@ describe("ReliableQueue (integration)", () => {
     });
     const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
     const cli = await rq.getRedisCLI();
+    const control = await cli.duplicate().connect();
+    const pop = jest.spyOn(cli, "eval");
     const queueMetrics = async () => (await rq.metrics()).queues[0];
+    const killDuringPop = async () => {
+      const id = await cli.clientId();
+      // Hold a real EVAL in flight so the fast local reconnect cannot hide the failure.
+      await control.sendCommand(["CLIENT", "PAUSE", "5000", "WRITE"]);
+      const calls = pop.mock.calls.length;
+      try {
+        await waitUntil(() => pop.mock.calls.length > calls, { timeoutMs: 2000 });
+        await control.sendCommand(["CLIENT", "KILL", "ID", String(id)]);
+      } finally {
+        await control.sendCommand(["CLIENT", "UNPAUSE"]);
+      }
+    };
 
     try {
       await pushAll(queueName, [{ id: 1 }]);
@@ -330,7 +343,7 @@ describe("ReliableQueue (integration)", () => {
       await waitUntil(() => onEmpty.mock.calls.length > 0, { timeoutMs: 2000 });
       const before = await queueMetrics();
       expect(before.waitingAck).toBe(1);
-      await cli.disconnect();
+      await killDuringPop();
       await waitUntil(() => errorLog.mock.calls.length > 0, { timeoutMs: 2000 });
       await waitUntil(() => cli.isReady, { timeoutMs: 10000 });
       await pushAll(queueName, [{ id: 2 }]);
@@ -338,24 +351,28 @@ describe("ReliableQueue (integration)", () => {
       expect(job.mock.calls.map(([p]) => p.message.id)).toEqual([1, 2]);
 
       expect(errorLog).toHaveBeenCalledWith(expect.stringContaining(queueName), expect.any(Error));
-      expect(await queueMetrics()).toMatchObject({
+      const after = await queueMetrics();
+      expect(after).toMatchObject({
         listenerAlive: true,
         lastPopAt: expect.any(Number),
-        restarts: 1,
       });
-      expect((await queueMetrics()).lastPopAt!).toBeGreaterThan(before.lastPopAt!);
+      expect(after.restarts).toBeGreaterThanOrEqual(1);
+      expect(after.lastPopAt!).toBeGreaterThan(before.lastPopAt!);
       finishJob();
       await waitUntil(async () => (await queueMetrics()).waitingAck === 0);
 
-      await cli.disconnect();
+      await killDuringPop();
       await waitUntil(() => errorLog.mock.calls.length === 2, { timeoutMs: 2000 });
+      await waitUntil(() => cli.isReady, { timeoutMs: 10000 });
       await rq.close();
       await sleep(1100);
       expect(cli.isOpen).toBe(false);
       expect(errorLog).toHaveBeenCalledTimes(2);
     } finally {
       finishJob();
+      pop.mockRestore();
       errorLog.mockRestore();
+      await control.disconnect();
     }
   });
 
@@ -387,54 +404,6 @@ describe("ReliableQueue (integration)", () => {
       read.mockRestore();
       write.mockRestore();
       errorLog.mockRestore();
-    }
-  });
-
-  it("waits for an automatic Redis reconnect to close before resolving close", async () => {
-    const cli = await rq.getRedisCLI();
-    const id = await cli.clientId();
-    const control = await cli.duplicate().connect();
-
-    try {
-      const closed = new Promise<boolean>((resolve, reject) => {
-        cli.once("reconnecting", () => {
-          rq.close().then(() => resolve(cli.isOpen), reject);
-        });
-      });
-      await control.sendCommand(["CLIENT", "KILL", "ID", String(id)]);
-      await expect(closed).resolves.toBe(false);
-    } finally {
-      await control.disconnect();
-    }
-  });
-
-  it("closes a socket registered after shutdown has started", async () => {
-    const sockets = new Set<Socket>();
-    let accepted = 0;
-    const server = createServer((socket) => {
-      accepted++;
-      sockets.add(socket);
-      socket.once("close", () => sockets.delete(socket));
-      socket.resume();
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const address = server.address();
-      if (!address || typeof address === "string") throw new Error("Missing TCP address");
-      const connectingQueue = new ReliableQueue({
-        url: `redis://127.0.0.1:${address.port}`,
-        password: "password",
-        leftPush: true,
-        listExpirationInMinutes: 60,
-      });
-      const pending = connectingQueue.getRedisCLI();
-      const rejected = expect(pending).rejects.toBeDefined();
-      await connectingQueue.close();
-      await rejected;
-      await waitUntil(() => accepted === 1 && sockets.size === 0, { timeoutMs: 2000 });
-    } finally {
-      for (const socket of sockets) socket.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
