@@ -1,4 +1,5 @@
 import { ReliableQueue } from "../lib";
+import { ListenParamsDTO } from "../lib/types";
 import { setTimeout as sleep } from "timers/promises";
 
 jest.setTimeout(90000);
@@ -6,8 +7,7 @@ jest.setTimeout(90000);
 const REDIS_URL = process.env.TEST_REDIS_URL || "redis://localhost:6399";
 const REDIS_PASSWORD = process.env.TEST_REDIS_PASSWORD ?? "password";
 
-// Each test uses its own queue name so listeners (which run forever) never
-// interfere across tests, and we share a single ReliableQueue for the suite.
+// Each test uses its own queue and listener.
 let queueSeq = 0;
 const uniqueQueue = (label: string) =>
   `test:${label}:${Date.now()}:${queueSeq++}`;
@@ -40,7 +40,7 @@ class ConcurrencyTracker {
 describe("ReliableQueue (integration)", () => {
   let rq: ReliableQueue;
 
-  beforeAll(async () => {
+  beforeEach(async () => {
     rq = new ReliableQueue({
       url: REDIS_URL,
       password: REDIS_PASSWORD,
@@ -52,7 +52,7 @@ describe("ReliableQueue (integration)", () => {
     await cli.ping();
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     try {
       const cli = await rq.getRedisCLI();
       await cli.flushDb();
@@ -66,18 +66,15 @@ describe("ReliableQueue (integration)", () => {
     }
   };
 
-  const baseListen = <T>(overrides: Partial<Parameters<ReliableQueue["listen"]>[0]> & {
-    queueName: string;
-    workers: number;
-    job: (p: { message: T }) => Promise<void>;
-  }) => {
+  const baseListen = <T>(overrides: Partial<ListenParamsDTO<T>> &
+    Pick<ListenParamsDTO<T>, "queueName" | "workers" | "job">) => {
     rq.listen<T>({
       emptyQueueTimeoutMilliseconds: 20,
       messageTimeoutMilliseconds: 60_000,
       errorHandler: async () => {},
       transform: async (m) => JSON.parse(m) as T,
       ...overrides,
-    } as any);
+    });
   };
 
   it("delivers every message exactly once", async () => {
@@ -277,7 +274,7 @@ describe("ReliableQueue (integration)", () => {
     expect(await cli.lLen(queueName + "-ack")).toBe(0);
   });
 
-  it("FIX (visibility timeout): redelivers a message when the job outlives the timeout", async () => {
+  it("redelivers after the visibility timeout with the job timeout disabled", async () => {
     // Timestamps used to be frozen at process start, which permanently disabled
     // the Lua ACK-recovery path: an unacked (slow/crashed) message was never
     // redelivered. Now that `now` advances per iteration, a job that runs
@@ -286,20 +283,203 @@ describe("ReliableQueue (integration)", () => {
     await pushAll(queueName, [{ id: 1 }]);
 
     let deliveries = 0;
+    let finishJob = () => {};
+    const jobCanFinish = new Promise<void>((resolve) => {
+      finishJob = resolve;
+    });
     baseListen<{ id: number }>({
       queueName,
       workers: 2,
       messageTimeoutMilliseconds: 600, // short visibility window
+      jobTimeoutMilliseconds: 0,
       job: async () => {
         deliveries++;
-        await sleep(1500); // exceeds the timeout -> should be re-delivered
+        await jobCanFinish;
       },
     });
 
     // Should be delivered more than once because the first attempt never acks
     // within the visibility window.
-    await waitUntil(() => deliveries >= 2, { timeoutMs: 15000 });
-    expect(deliveries).toBeGreaterThanOrEqual(2);
+    try {
+      await waitUntil(() => deliveries >= 2, { timeoutMs: 15000 });
+      expect(deliveries).toBeGreaterThanOrEqual(2);
+    } finally {
+      finishJob();
+    }
+    await waitUntil(async () => (await rq.metrics()).queues[0].workersRunning === 0);
+  });
+
+  it("recovers after Redis kills the connection and cancels later retries on close", async () => {
+    const queueName = uniqueQueue("redis-recovery");
+    const onEmpty = jest.fn(async () => {});
+    let finishJob = () => {};
+    const jobCanFinish = new Promise<void>((resolve) => {
+      finishJob = resolve;
+    });
+    const job = jest.fn(async ({ message }: { message: { id: number } }) => {
+      if (message.id === 1) await jobCanFinish;
+    });
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const cli = await rq.getRedisCLI();
+    const control = await cli.duplicate().connect();
+    const pop = jest.spyOn(cli, "eval");
+    const queueMetrics = async () => (await rq.metrics()).queues[0];
+    const killDuringPop = async () => {
+      const id = await cli.clientId();
+      // Hold a real EVAL in flight so the fast local reconnect cannot hide the failure.
+      await control.sendCommand(["CLIENT", "PAUSE", "5000", "WRITE"]);
+      const calls = pop.mock.calls.length;
+      try {
+        await waitUntil(() => pop.mock.calls.length > calls, { timeoutMs: 2000 });
+        await control.sendCommand(["CLIENT", "KILL", "ID", String(id)]);
+      } finally {
+        await control.sendCommand(["CLIENT", "UNPAUSE"]);
+      }
+    };
+
+    try {
+      await pushAll(queueName, [{ id: 1 }]);
+      baseListen({ queueName, workers: 2, queueEmptyHandler: onEmpty, job });
+      await waitUntil(() => onEmpty.mock.calls.length > 0, { timeoutMs: 2000 });
+      const before = await queueMetrics();
+      expect(before.waitingAck).toBe(1);
+      await killDuringPop();
+      await waitUntil(() => errorLog.mock.calls.length > 0, { timeoutMs: 2000 });
+      await waitUntil(() => cli.isReady, { timeoutMs: 10000 });
+      await pushAll(queueName, [{ id: 2 }]);
+      await waitUntil(() => job.mock.calls.some(([p]) => p.message.id === 2), { timeoutMs: 5000 });
+      expect(job.mock.calls.map(([p]) => p.message.id)).toEqual([1, 2]);
+
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining(queueName), expect.any(Error));
+      const after = await queueMetrics();
+      expect(after).toMatchObject({
+        listenerAlive: true,
+        lastPopAt: expect.any(Number),
+      });
+      expect(after.restarts).toBeGreaterThanOrEqual(1);
+      expect(after.lastPopAt!).toBeGreaterThan(before.lastPopAt!);
+      finishJob();
+      await waitUntil(async () => (await queueMetrics()).waitingAck === 0);
+
+      await killDuringPop();
+      await waitUntil(() => errorLog.mock.calls.length === 2, { timeoutMs: 2000 });
+      await waitUntil(() => cli.isReady, { timeoutMs: 10000 });
+      await rq.close();
+      await sleep(1100);
+      expect(cli.isOpen).toBe(false);
+      expect(errorLog).toHaveBeenCalledTimes(2);
+    } finally {
+      finishJob();
+      pop.mockRestore();
+      errorLog.mockRestore();
+      await control.disconnect();
+    }
+  });
+
+  it("retries startup when an ACK read fails and a transfer reply is lost", async () => {
+    const queueName = uniqueQueue("retry-startup");
+    const cli = await rq.getRedisCLI();
+    await pushAll(queueName, [{ id: 2 }]);
+    await cli.rPush(queueName + "-ack", `${Date.now() + 60_000}|{"id":1}`);
+    const read = jest.spyOn(cli, "lLen").mockRejectedValueOnce(new Error("scan failed"));
+    const evalCommand = cli.eval.bind(cli);
+    const write = jest.spyOn(cli, "eval").mockImplementationOnce(async (...args) => {
+      await evalCommand(...args);
+      throw new Error("transfer reply lost");
+    });
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const seen: number[] = [];
+
+    try {
+      baseListen<{ id: number }>({
+        queueName,
+        workers: 1,
+        job: async ({ message }) => { seen.push(message.id); },
+      });
+      await waitUntil(() => seen.length === 2, { timeoutMs: 5000 });
+      expect(seen).toEqual([1, 2]);
+      expect(errorLog).toHaveBeenCalledTimes(2);
+      await waitUntil(async () => (await rq.metrics()).queues[0].waitingAck === 0);
+    } finally {
+      read.mockRestore();
+      write.mockRestore();
+      errorLog.mockRestore();
+    }
+  });
+
+  it("times out a stuck job by default, aborts its signal and frees its worker", async () => {
+    const queueName = uniqueQueue("stuck-job");
+    await pushAll(queueName, [{ id: 1 }, { id: 2 }]);
+
+    let stuckSignal: AbortSignal | undefined;
+    const errorHandler = jest.fn(async (_error: Error, _message: string) => {});
+    const processed: number[] = [];
+    baseListen<{ id: number }>({
+      queueName,
+      workers: 1,
+      messageTimeoutMilliseconds: 100,
+      errorHandler,
+      job: async ({ message, signal }) => {
+        if (message.id === 1) {
+          stuckSignal = signal;
+          await new Promise<void>(() => {});
+        }
+        processed.push(message.id);
+      },
+    });
+
+    await waitUntil(() => processed.includes(2), { timeoutMs: 2000 });
+    await waitUntil(async () => (await rq.metrics()).queues[0].waitingAck === 0, { timeoutMs: 2000 });
+    expect(processed).toEqual([2]);
+    expect(stuckSignal?.aborted).toBe(true);
+    expect(errorHandler).toHaveBeenCalledTimes(1);
+    expect(errorHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "JobTimeoutError", queueName }),
+      JSON.stringify({ id: 1 })
+    );
+  });
+
+  it("bounds stalled timeout cleanup and observes late job and handler rejection", async () => {
+    const queueName = uniqueQueue("stalled-cleanup");
+    const cli = await rq.getRedisCLI();
+    const pending = new Promise<never>(() => {});
+    const lateError = new Error("late job rejection");
+    const handlerError = new Error("late handler rejection");
+    let failHandler = () => {};
+    const acknowledge = jest.spyOn(cli, "lRem").mockImplementationOnce(() => pending);
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    await pushAll(queueName, [{ id: 1 }, { id: 2 }]);
+    const seen: number[] = [];
+
+    try {
+      baseListen<{ id: number }>({
+        queueName,
+        workers: 1,
+        jobTimeoutMilliseconds: 50,
+        job: async ({ message, signal }) => {
+          if (message.id === 1) {
+            await new Promise<void>((_, reject) => {
+              signal.addEventListener("abort", () => reject(lateError), { once: true });
+            });
+          }
+          seen.push(message.id);
+        },
+        errorHandler: () => new Promise<void>((_, reject) => {
+          failHandler = () => reject(handlerError);
+        }),
+      });
+      await waitUntil(() => seen.length === 1, { timeoutMs: 5000 });
+      expect(seen).toEqual([2]);
+      expect(acknowledge).toHaveBeenCalledWith(queueName + "-ack", 1, expect.stringContaining('{"id":1}'));
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining("cleanup exceeded"), expect.any(Error));
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining(queueName), lateError);
+      failHandler();
+      await waitUntil(() => errorLog.mock.calls.some(([, error]) => error === handlerError));
+      await waitUntil(async () => (await rq.metrics()).queues[0].workersRunning === 0);
+    } finally {
+      acknowledge.mockRestore();
+      errorLog.mockRestore();
+    }
   });
 
   it("exposes metrics for listening queues", async () => {

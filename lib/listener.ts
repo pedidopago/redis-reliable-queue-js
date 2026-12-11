@@ -1,16 +1,29 @@
 import { logger } from "./logger";
 import { ListenParamsDTO, PopMessageResponseDTO } from "./types";
 import { ReliableQueueCluster } from "./worker";
-import { setTimeout } from "timers/promises";
+import { setTimeout as sleep } from "timers/promises";
 
 type ReliableQueueListenerParamsDTO<MessageType> = {
   config: ListenParamsDTO<MessageType>;
   cluster: ReliableQueueCluster;
-  messagePopper: AsyncGenerator<PopMessageResponseDTO>;
+  messagePopper: (signal: AbortSignal) => AsyncGenerator<PopMessageResponseDTO>;
   onInit: () => Promise<void>;
 };
 
+export class JobTimeoutError extends Error {
+  constructor(readonly queueName: string, timeoutMilliseconds: number) {
+    super(`Job on queue "${queueName}" timed out after ${timeoutMilliseconds} ms`);
+    this.name = "JobTimeoutError";
+  }
+}
+
 export class ReliableQueueListener<MessageType> {
+  private readonly controller = new AbortController();
+  private lastPopAt?: number;
+  private listenerAlive = false;
+  private restarts = 0;
+  private backoff = 1000;
+
   constructor(
     private readonly params: ReliableQueueListenerParamsDTO<MessageType>
   ) {}
@@ -19,10 +32,140 @@ export class ReliableQueueListener<MessageType> {
     return this.params.cluster;
   }
 
-  async listen(): Promise<void> {
-    await this.params.onInit();
+  get health() {
+    return {
+      lastPopAt: this.lastPopAt,
+      listenerAlive: this.listenerAlive && !this.controller.signal.aborted,
+      restarts: this.restarts,
+    };
+  }
 
-    for await (const { ack, isEmpty, message } of this.params.messagePopper) {
+  stop() {
+    this.controller.abort();
+  }
+
+  logError(message: string, error: unknown) {
+    const context = `${message} for queue "${this.params.config.queueName}"`;
+    logger(context, error instanceof Error ? error.message : String(error));
+    console.error(context, error);
+  }
+
+  async listen(): Promise<void> {
+    const { signal } = this.controller;
+    let initialize = true;
+
+    while (!signal.aborted) {
+      this.listenerAlive = true;
+      try {
+        if (initialize) {
+          await this.params.onInit();
+          initialize = false;
+        }
+        if (signal.aborted) return;
+
+        await this.consume(signal);
+        if (!signal.aborted) throw new Error("Message popper ended unexpectedly");
+      } catch (error) {
+        if (!signal.aborted) this.logError("Listener stopped consuming", error);
+      } finally {
+        this.listenerAlive = false;
+      }
+
+      if (signal.aborted) return;
+      try {
+        await sleep(this.backoff, undefined, { signal });
+      } catch (error) {
+        if (signal.aborted) return;
+        throw error;
+      }
+      if (signal.aborted) return;
+      this.restarts++;
+      this.backoff = Math.min(this.backoff * 2, 30_000);
+    }
+  }
+
+  private async runJob(message: MessageType): Promise<void> {
+    const { config } = this.params;
+    const { queueName, jobTimeoutMilliseconds, messageTimeoutMilliseconds } = config;
+    const timeoutMs = jobTimeoutMilliseconds ?? messageTimeoutMilliseconds;
+    const controller = new AbortController();
+    if (!(timeoutMs > 0 && Number.isFinite(timeoutMs))) {
+      return config.job({ message, signal: controller.signal });
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      const expire = () => {
+        const error = new JobTimeoutError(queueName, timeoutMs);
+        reject(error);
+        controller.abort(error);
+      };
+      // Node clamps timer delays above a signed 32-bit integer to 1 ms.
+      timer = setTimeout(expire, Math.min(timeoutMs, 2_147_483_647));
+    });
+
+    try {
+      const runningJob = Promise.resolve(config.job({ message, signal: controller.signal }))
+        .catch((error) => {
+          if (controller.signal.aborted) {
+            this.logError("Job rejected after timeout", error);
+          }
+          throw error;
+        });
+      await Promise.race([runningJob, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async handleFailure(
+    error: unknown,
+    message: string,
+    ack: () => Promise<void>
+  ) {
+    const report = async () => {
+      try {
+        await this.params.config.errorHandler(
+          error instanceof Error ? error : new Error(String(error)),
+          message
+        );
+        return true;
+      } catch (handlerError) {
+        this.logError("Error handler failed", handlerError);
+        return false;
+      }
+    };
+    const acknowledge = async () => {
+      try {
+        await ack();
+      } catch (ackError) {
+        this.logError("Message acknowledgement failed", ackError);
+      }
+    };
+
+    if (!(error instanceof JobTimeoutError)) {
+      if (await report()) await acknowledge();
+      return;
+    }
+
+    const controller = new AbortController();
+    try {
+      await Promise.race([
+        Promise.all([report(), acknowledge()]),
+        sleep(1000, undefined, { signal: controller.signal }).then(() => {
+          this.logError("Job timeout cleanup exceeded 1000 ms", error);
+        }),
+      ]);
+    } finally {
+      controller.abort();
+    }
+  }
+
+  private async consume(signal: AbortSignal): Promise<void> {
+    for await (const { ack, isEmpty, message } of this.params.messagePopper(signal)) {
+      if (signal.aborted) return;
+      this.lastPopAt = Date.now();
+      this.backoff = 1000;
       logger("Message received from queue", {
         queueName: this.params.config.queueName,
         message,
@@ -35,7 +178,9 @@ export class ReliableQueueListener<MessageType> {
           });
           if (this.params.config.queueEmptyHandler)
             await this.params.config.queueEmptyHandler();
-          await setTimeout(this.params.config.emptyQueueTimeoutMilliseconds);
+          await sleep(this.params.config.emptyQueueTimeoutMilliseconds, undefined, {
+            signal,
+          });
           continue;
         }
 
@@ -48,12 +193,7 @@ export class ReliableQueueListener<MessageType> {
           : true;
 
         if (!validated) {
-          await this.params.config.errorHandler(
-            new Error("Message validation failed"),
-            message
-          );
-          await ack();
-          continue;
+          throw new Error("Message validation failed");
         }
 
         let mutexKey: string | undefined;
@@ -68,9 +208,7 @@ export class ReliableQueueListener<MessageType> {
               queueName: this.params.config.queueName,
               message: transformedMessage,
             });
-            await this.params.config.job({
-              message: transformedMessage,
-            });
+            await this.runJob(transformedMessage);
             await ack();
           } catch (e) {
             logger("Job failed", {
@@ -78,9 +216,7 @@ export class ReliableQueueListener<MessageType> {
               message: transformedMessage,
               error: e,
             });
-            const error = e as Error;
-            await this.params.config.errorHandler(error, message);
-            await ack();
+            await this.handleFailure(e, message, ack);
           }
         };
 
@@ -92,11 +228,11 @@ export class ReliableQueueListener<MessageType> {
         await this.cluster.addJob({
           job,
           mutexKey,
+          signal,
         });
       } catch (e) {
-        const error = e as Error;
-        await this.params.config.errorHandler(error, message);
-        await ack();
+        if (signal.aborted) return;
+        await this.handleFailure(e, message, ack);
       }
     }
   }

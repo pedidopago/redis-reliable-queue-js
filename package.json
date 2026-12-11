@@ -1,12 +1,12 @@
 {
   "name": "@pedidopago/redis-reliable-queue",
-  "version": "2.4.2",
+  "version": "2.5.0",
   "description": "Reliable queue pattern using Redis as a backend",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "test": "jest --runInBand --forceExit"
+    "test": "jest --runInBand --detectOpenHandles"
   },
   "repository": {
     "type": "git",
@@ -19,7 +19,7 @@
   },
   "homepage": "https://github.com/pedidopago/redis-reliable-queue-js#readme",
   "dependencies": {
-    "redis": "^4.6.4"
+    "redis": "^4.7.0"
   },
   "publishConfig": {
     "@pedidopago:registry": "https://npm.pkg.github.com/"
