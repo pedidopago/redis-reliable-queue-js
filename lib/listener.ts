@@ -58,8 +58,8 @@ export class ReliableQueueListener<MessageType> {
       this.listenerAlive = true;
       try {
         if (initialize) {
-          initialize = false;
           await this.params.onInit();
+          initialize = false;
         }
         if (signal.aborted) return;
 
@@ -132,21 +132,41 @@ export class ReliableQueueListener<MessageType> {
     message: string,
     ack: () => Promise<void>
   ) {
-    try {
-      await this.params.config.errorHandler(
-        error instanceof Error ? error : new Error(String(error)),
-        message
-      );
-    } catch (handlerError) {
-      this.logError("Error handler failed", handlerError);
-      // Keep failed jobs recoverable by the visibility timeout. A job timeout
-      // is terminal for this attempt and still needs an ACK.
-      if (!(error instanceof JobTimeoutError)) return;
+    const report = async () => {
+      try {
+        await this.params.config.errorHandler(
+          error instanceof Error ? error : new Error(String(error)),
+          message
+        );
+        return true;
+      } catch (handlerError) {
+        this.logError("Error handler failed", handlerError);
+        return false;
+      }
+    };
+    const acknowledge = async () => {
+      try {
+        await ack();
+      } catch (ackError) {
+        this.logError("Message acknowledgement failed", ackError);
+      }
+    };
+
+    if (!(error instanceof JobTimeoutError)) {
+      if (await report()) await acknowledge();
+      return;
     }
+
+    const controller = new AbortController();
     try {
-      await ack();
-    } catch (ackError) {
-      this.logError("Message acknowledgement failed", ackError);
+      await Promise.race([
+        Promise.all([report(), acknowledge()]),
+        sleep(1000, undefined, { signal: controller.signal }).then(() => {
+          this.logError("Job timeout cleanup exceeded 1000 ms", error);
+        }),
+      ]);
+    } finally {
+      controller.abort();
     }
   }
 

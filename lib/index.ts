@@ -17,6 +17,7 @@ export { JobTimeoutError } from "./listener";
 export class ReliableQueue {
   #redisCli?: RedisClientType<any, any, any>;
   #redisConnecting?: Promise<unknown>;
+  #redisSocketConnected = false;
   #closed = false;
   #ackSuffix = "-ack";
   #listeners: Map<string, ReliableQueueListener<any>> = new Map<
@@ -30,18 +31,15 @@ export class ReliableQueue {
   ): Promise<RedisClientType<any, any, any>> {
     if (this.#closed) throw new Error("ReliableQueue is closed");
 
-    const existing = this.#redisCli;
-    if (existing && (!reconnect || existing.isOpen || this.#redisConnecting)) {
-      await this.#redisConnecting;
-      return existing;
+    const cli = this.#redisCli ?? this.createRedisClient();
+    if (!this.#redisCli || (reconnect && !cli.isOpen && !this.#redisConnecting)) {
+      this.#redisCli = cli;
+      this.#redisConnecting = cli.connect().finally(() => {
+        this.#redisConnecting = undefined;
+      });
     }
-
-    const cli = existing ?? this.createRedisClient();
-    this.#redisCli = cli;
-    this.#redisConnecting = cli.connect().finally(() => {
-      this.#redisConnecting = undefined;
-    });
     await this.#redisConnecting;
+    if (this.#closed) throw new Error("ReliableQueue is closed");
     return cli;
   }
 
@@ -51,7 +49,8 @@ export class ReliableQueue {
       password: this.config.password,
       socket: {
         connectTimeout: 1000,
-        reconnectStrategy(retries, cause) {
+        reconnectStrategy: (retries, cause) => {
+          if (this.#closed) return false;
           logger("Redis reconnecting", { retries, cause });
           return Math.min(retries * 50, 10000);
         },
@@ -59,7 +58,14 @@ export class ReliableQueue {
     });
 
     cli.on("connect", () => {
+      this.#redisSocketConnected = true;
       logger("Redis connecting");
+      if (this.#closed) {
+        // node-redis cannot disconnect a socket until it has registered it.
+        void Promise.resolve()
+          .then(() => this.disconnectRedis())
+          .catch((error) => console.error("Redis disconnect failed", error));
+      }
     });
 
     cli.on("error", (err) => {
@@ -71,10 +77,12 @@ export class ReliableQueue {
     });
 
     cli.on("end", () => {
+      this.#redisSocketConnected = false;
       logger("Redis disconnected");
     });
 
     cli.on("reconnecting", () => {
+      this.#redisSocketConnected = false;
       logger("Redis reconnecting");
     });
 
@@ -92,15 +100,14 @@ export class ReliableQueue {
   }
 
   private async moveAckToPrimaryQueue(queueName: string) {
-    const cli = await this.redisCliRef();
+    const cli = await this.redisCliRef(true);
     const ackList = queueName + this.#ackSuffix;
 
     const length = await cli.lLen(ackList);
     const charToSplit = "|";
 
     for (let i = length - 1; i !== -1; i--) {
-      const cliForItem = await this.redisCliRef();
-      const item = await cliForItem.lIndex(ackList, i);
+      const item = await cli.lIndex(ackList, i);
 
       if (!item) break;
 
@@ -108,8 +115,17 @@ export class ReliableQueue {
       const message = item.slice(splitIndex + 1);
       const pushCommand = this.config.leftPush ? "rPush" : "lPush";
 
-      await cli[pushCommand](queueName, message);
-      await cli.lRem(ackList, 1, item);
+      try {
+        await cli[pushCommand](queueName, message);
+        await cli.lRem(ackList, 1, item);
+      } catch (error) {
+        // A disconnected client cannot tell whether the push took effect.
+        // Resume polling and let Lua recover any ACKs left in the list.
+        const context = `Initial ACK recovery interrupted for queue "${queueName}"`;
+        logger(context, error instanceof Error ? error.message : String(error));
+        console.error(context, error);
+        return;
+      }
     }
   }
 
@@ -284,6 +300,16 @@ export class ReliableQueue {
   async close() {
     this.#closed = true;
     for (const listener of this.#listeners.values()) listener.stop();
-    if (this.#redisCli?.isOpen) await this.#redisCli.disconnect();
+    const connecting = this.#redisConnecting;
+    await this.disconnectRedis();
+    await connecting?.catch(() => {
+      // Connection failures during shutdown were already emitted by Redis.
+    });
+  }
+
+  private async disconnectRedis() {
+    if (this.#redisSocketConnected && this.#redisCli?.isOpen) {
+      await this.#redisCli.disconnect();
+    }
   }
 }
