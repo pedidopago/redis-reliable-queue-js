@@ -55,9 +55,19 @@ the listener waits for a worker slot before pulling another message from Redis.
 With `getMutex`, the listener may hold one additional message while it waits
 for the worker that can take its mutex key.
 
+When assigning a job without a mutex, the listener prefers an idle worker.
+Once queued on a busy worker, the job waits for that worker even if another
+worker becomes idle. Time spent waiting in the worker's queue counts toward
+the Redis visibility window (`messageTimeoutMilliseconds`), which starts when
+the message is popped. Set `messageTimeoutMilliseconds` to at least
+`(1 + N) ×` the duration in milliseconds of your slowest job.
+
 `rq.listen()` throws if `workers × (1 + maxQueuedJobsPerWorker)` exceeds the
 Redis ACK list limit of 1,000. The check uses the effective queue limit and
 rounds fractional counts up to match the number of jobs the workers can hold.
+The check applies to each listener's configuration. The Redis ACK list is
+shared by all processes and pods listening to the same queue, so size their
+combined capacity to fit within 1,000 ACK entries.
 
 ## Changelog
 
@@ -84,7 +94,12 @@ rounds fractional counts up to match the number of jobs the workers can hold.
   listener is running outside restart backoff), and `restarts` (the number of
   restarts). `lastPopAt` is absent until the first successful poll.
 - `maxQueuedJobsPerWorker` also limits waiting jobs for listeners without a
-  mutex. Idle workers still take priority.
+  mutex. The listener prefers an idle worker when assigning a job. Once queued
+  on a busy worker, the job waits for that worker even if another becomes idle.
+  That wait counts toward `messageTimeoutMilliseconds`. Set it to at least
+  `(1 + N) ×` the duration in milliseconds of your slowest job, where `N` is
+  the per-worker queue limit. The 1,000-entry ACK limit is shared across all
+  processes and pods listening to the same queue.
 
 For a liveness check, set a deadline for collecting Redis metrics and allow a
 grace period on startup. Choose a threshold that accounts for the empty poll
