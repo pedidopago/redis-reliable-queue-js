@@ -42,6 +42,7 @@ export class ReliableQueueListener<MessageType> {
 
   stop() {
     this.controller.abort();
+    this.cluster.discardQueuedJobs();
   }
 
   logError(message: string, error: unknown) {

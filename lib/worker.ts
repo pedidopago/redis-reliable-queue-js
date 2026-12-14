@@ -84,6 +84,10 @@ class ReliableQueueWorker {
     this.#jobs.push(job);
   }
 
+  discardQueuedJobs() {
+    this.#jobs.length = 0;
+  }
+
   toJSON(): ReliableQueueWorkerData {
     return {
       id: this.#id,
@@ -96,7 +100,7 @@ class ReliableQueueWorker {
 type ReliableQueueClusterParamsDTO = {
   clusterId: string;
   maxWorkers: number;
-  maxQueuedJobsPerWorker?: number;
+  maxQueuedJobsPerWorker: number;
 };
 
 type AddJobParamsDTO = {
@@ -122,10 +126,7 @@ export class ReliableQueueCluster {
     // running). This is the memory backpressure knob: past this point
     // the listener waits for a slot instead of piling jobs in memory, which stops
     // the listener from draining the whole Redis list into the process.
-    this.#maxQueuedJobsPerWorker = Math.max(
-      1,
-      params.maxQueuedJobsPerWorker ?? 1
-    );
+    this.#maxQueuedJobsPerWorker = params.maxQueuedJobsPerWorker;
     // Waiters register one listener per wait; with many workers we can briefly
     // exceed Node's default of 10. Lift the cap to avoid a false-positive leak
     // warning (listeners are always removed after firing).
@@ -192,6 +193,10 @@ export class ReliableQueueCluster {
     while (!signal.aborted && !this.findAvailableWorker()) {
       await this.waitForWorkerSlot(signal);
     }
+  }
+
+  discardQueuedJobs() {
+    for (const worker of this.#workers) worker.discardQueuedJobs();
   }
 
   async addJob(params: AddJobParamsDTO) {

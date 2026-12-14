@@ -296,6 +296,69 @@ describe("ReliableQueue (integration)", () => {
     expect(seen).toEqual(messages.map(({ id }) => id));
   });
 
+  it("rejects listener capacity above the Redis ACK list limit", () => {
+    const queueName = uniqueQueue("ack-capacity");
+    const options = { queueName, workers: 2, job: async () => {} };
+
+    expect(() => baseListen({ ...options, maxQueuedJobsPerWorker: 500 }))
+      .toThrow(/workers \* \(1 \+ maxQueuedJobsPerWorker\).*ACK list limit of 1000/);
+    expect(() => baseListen({ ...options, maxQueuedJobsPerWorker: 499 }))
+      .not.toThrow();
+  });
+
+  it("discards jobs still queued at close and recovers them from Redis", async () => {
+    const queueName = uniqueQueue("close-with-queued-job");
+    const ackList = queueName + "-ack";
+    await pushAll(queueName, [{ id: 1 }, { id: 2 }]);
+    const started: number[] = [];
+    let finishFirst = () => {};
+    const firstJob = new Promise<void>((resolve) => { finishFirst = resolve; });
+
+    try {
+      baseListen<{ id: number }>({
+        queueName,
+        workers: 1,
+        job: async ({ message }) => {
+          started.push(message.id);
+          if (message.id === 1) await firstJob;
+        },
+      });
+      await waitUntil(async () => {
+        const [queue] = (await rq.metrics()).queues;
+        return queue.workers[0]?.jobsLength === 1;
+      }, { timeoutMs: 2000 });
+      expect(started).toEqual([1]);
+      await rq.close();
+    } finally {
+      finishFirst();
+    }
+
+    rq = new ReliableQueue({
+      url: REDIS_URL,
+      password: REDIS_PASSWORD,
+      leftPush: true,
+      listExpirationInMinutes: 60,
+    });
+    const cli = await rq.getRedisCLI();
+    expect(await cli.lRange(ackList, 0, -1)).toEqual([
+      expect.stringMatching(/\|\{"id":1\}$/),
+      expect.stringMatching(/\|\{"id":2\}$/),
+    ]);
+
+    const recovered: number[] = [];
+    baseListen<{ id: number }>({
+      queueName,
+      workers: 1,
+      job: async ({ message }) => { recovered.push(message.id); },
+    });
+    await waitUntil(async () =>
+      recovered.length === 2 && (await cli.lLen(ackList)) === 0,
+      { timeoutMs: 2000 }
+    );
+    expect(started).toEqual([1]);
+    expect(recovered).toContain(2);
+  });
+
   it("calls errorHandler and acks (no infinite redelivery) when a job throws", async () => {
     const queueName = uniqueQueue("job-error");
     await pushAll(queueName, [{ id: 1 }]);

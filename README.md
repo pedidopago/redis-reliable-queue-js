@@ -55,13 +55,18 @@ the listener waits for a worker slot before pulling another message from Redis.
 With `getMutex`, the listener may hold one additional message while it waits
 for the worker that can take its mutex key.
 
+`rq.listen()` throws if `workers × (1 + maxQueuedJobsPerWorker)` exceeds the
+Redis ACK list limit of 1,000. The check uses the effective queue limit and
+rounds fractional counts up to match the number of jobs the workers can hold.
+
 ## Changelog
 
 ### 2.5.0
 
 - Listeners resume automatically after consumption fails. The retry delay grows
   from 1 to 30 seconds and resets after a successful poll. Call `await rq.close()`
-  to stop polling and cancel pending restarts.
+  to stop polling, cancel pending restarts, and discard jobs still waiting in
+  worker queues. Their ACK entries stay in Redis for the next listener to recover.
 - A running job times out after `jobTimeoutMilliseconds`, which defaults to
   `messageTimeoutMilliseconds`. Set it to `0` to disable the job timeout and
   keep Redis visibility-timeout redelivery. On timeout, the library aborts the

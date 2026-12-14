@@ -14,6 +14,8 @@ import {
 
 export { JobTimeoutError } from "./listener";
 
+const ACK_LIST_LIMIT = 1000;
+
 const restoreAck = `
   if redis.call("LINDEX", KEYS[2], ARGV[1]) == ARGV[2] then
     redis.call(ARGV[3], KEYS[1], ARGV[4])
@@ -150,7 +152,7 @@ export class ReliableQueue {
           expireTime,
           ackListExpireTime,
           popCommand,
-          "1000",
+          ACK_LIST_LIMIT.toString(),
         ],
       });
 
@@ -228,12 +230,23 @@ export class ReliableQueue {
       throw new Error(`Already listening ${params.queueName}`);
     }
 
+    const maxQueuedJobsPerWorker = Math.max(
+      1,
+      Math.ceil(params.maxQueuedJobsPerWorker ?? 1)
+    );
+    if (Math.ceil(params.workers) * (1 + maxQueuedJobsPerWorker) > ACK_LIST_LIMIT) {
+      throw new Error(
+        `Queue "${params.queueName}": workers * (1 + maxQueuedJobsPerWorker) ` +
+          `must not exceed the Redis ACK list limit of ${ACK_LIST_LIMIT}`
+      );
+    }
+
     logger(`Listening ${params.queueName}`);
 
     const cluster = new ReliableQueueCluster({
       clusterId: params.queueName,
       maxWorkers: params.workers,
-      maxQueuedJobsPerWorker: params.maxQueuedJobsPerWorker,
+      maxQueuedJobsPerWorker,
     });
 
     logger(`Starting ${params.workers} workers for ${params.queueName}`);
