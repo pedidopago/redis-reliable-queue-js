@@ -44,6 +44,17 @@ await finalizemsg(); // you must run this after you did something with msg succe
 // again once you instantiate rq.listen("id") after a restart
 ```
 
+### Worker queue limit
+
+Set `maxQueuedJobsPerWorker` in the options passed to `rq.listen()` to control
+how many jobs each worker can queue in memory while it runs one job. The default
+is `1`, and values below `1` are treated as `1`. The limit applies to jobs
+with and without a mutex. With a configured limit of `N`, the workers hold
+approximately `workers × (1 + N)` jobs in memory at most. Without `getMutex`,
+the listener waits for a worker slot before pulling another message from Redis.
+With `getMutex`, the listener may hold one additional message while it waits
+for the worker that can take its mutex key.
+
 ## Changelog
 
 ### 2.5.0
@@ -67,6 +78,8 @@ await finalizemsg(); // you must run this after you did something with msg succe
   successful Redis pop, even on an empty queue), `listenerAlive` (whether the
   listener is running outside restart backoff), and `restarts` (the number of
   restarts). `lastPopAt` is absent until the first successful poll.
+- `maxQueuedJobsPerWorker` also limits waiting jobs for listeners without a
+  mutex. Idle workers still take priority.
 
 For a liveness check, set a deadline for collecting Redis metrics and allow a
 grace period on startup. Choose a threshold that accounts for the empty poll

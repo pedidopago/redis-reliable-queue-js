@@ -230,6 +230,10 @@ export class ReliableQueueListener<MessageType> {
           mutexKey,
           signal,
         });
+        // Without getMutex, capacity can be checked before the next Redis pop.
+        if (!this.params.config.getMutex) {
+          await this.cluster.waitForUnkeyedWorker(signal);
+        }
       } catch (e) {
         if (signal.aborted) return;
         await this.handleFailure(e, message, ack);

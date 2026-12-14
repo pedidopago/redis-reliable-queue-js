@@ -246,6 +246,56 @@ describe("ReliableQueue (integration)", () => {
     expect(seen).toEqual(Array.from({ length: total }, (_, i) => i)); // FIFO kept
   });
 
+  it.each([
+    { limit: 3, expected: 3 },
+    { limit: undefined, expected: 1 },
+  ])("applies backpressure without a mutex (limit: $limit)", async ({ limit, expected }) => {
+    const queueName = uniqueQueue("unkeyed-backpressure");
+    const messages = Array.from({ length: 6 }, (_, id) => ({ id }));
+    const remaining = messages.length - (1 + expected);
+    await pushAll(queueName, messages);
+    const cli = await rq.getRedisCLI();
+    const seen: number[] = [];
+    let finishFirst = () => {};
+    let finishSecond = () => {};
+    const firstJob = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const secondJob = new Promise<void>((resolve) => { finishSecond = resolve; });
+
+    baseListen<{ id: number }>({
+      queueName,
+      workers: 1,
+      maxQueuedJobsPerWorker: limit,
+      job: async ({ message }) => {
+        seen.push(message.id);
+        if (message.id === 0) await firstJob;
+        if (message.id === 1) await secondJob;
+      },
+    });
+
+    try {
+      await waitUntil(async () => {
+        const [queue] = (await rq.metrics()).queues;
+        return queue.workers[0]?.jobsLength === expected;
+      }, { timeoutMs: 2000 });
+      await sleep(100);
+      expect(seen).toEqual([0]);
+      expect(await cli.lLen(queueName)).toBe(remaining);
+      expect(await cli.lLen(queueName + "-ack")).toBe(1 + expected);
+
+      finishFirst();
+      await waitUntil(async () => (await cli.lLen(queueName)) === remaining - 1);
+      expect(seen).toEqual([0, 1]);
+    } finally {
+      finishFirst();
+      finishSecond();
+    }
+
+    await waitUntil(async () =>
+      seen.length === messages.length && (await cli.lLen(queueName + "-ack")) === 0
+    );
+    expect(seen).toEqual(messages.map(({ id }) => id));
+  });
+
   it("calls errorHandler and acks (no infinite redelivery) when a job throws", async () => {
     const queueName = uniqueQueue("job-error");
     await pushAll(queueName, [{ id: 1 }]);
