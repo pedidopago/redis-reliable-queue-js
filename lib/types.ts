@@ -55,7 +55,7 @@ export type MetricsQueueDTO = {
   workers: ReliableQueueWorkerData[];
   workersRunning: number;
   workersLength: number;
-  queuedUnkeyedJobs: number;
+  queuedUnkeyedJobs?: number;
   waitingAck: number;
   /** Epoch milliseconds of the last successful pop, including empty polls. */
   lastPopAt?: number;
