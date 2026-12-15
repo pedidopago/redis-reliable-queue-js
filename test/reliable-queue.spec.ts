@@ -1,11 +1,19 @@
 import { ReliableQueue } from "../lib";
 import { ListenParamsDTO } from "../lib/types";
+import { lookup } from "dns";
+import net = require("net");
 import { setTimeout as sleep } from "timers/promises";
 
 jest.setTimeout(90000);
 
 const REDIS_URL = process.env.TEST_REDIS_URL || "redis://localhost:6399";
 const REDIS_PASSWORD = process.env.TEST_REDIS_PASSWORD ?? "password";
+const redisConfig = {
+  url: REDIS_URL,
+  password: REDIS_PASSWORD,
+  leftPush: true,
+  listExpirationInMinutes: 60,
+};
 
 // Each test uses its own queue and listener.
 let queueSeq = 0;
@@ -41,12 +49,7 @@ describe("ReliableQueue (integration)", () => {
   let rq: ReliableQueue;
 
   beforeEach(async () => {
-    rq = new ReliableQueue({
-      url: REDIS_URL,
-      password: REDIS_PASSWORD,
-      leftPush: true,
-      listExpirationInMinutes: 60,
-    });
+    rq = new ReliableQueue(redisConfig);
     // Fail fast if Redis is not reachable.
     const cli = await rq.getRedisCLI();
     await cli.ping();
@@ -617,6 +620,117 @@ describe("ReliableQueue (integration)", () => {
     expect(first.isReady).toBe(true);
     await pushAll(queueName, [1]);
     await waitUntil(async () => job.mock.calls.length === 1 && await first.lLen(queueName + "-ack") === 0);
+  });
+
+  it.each(["initial connection", "reconnect", "failed reconnect"] as const)(
+    "closes all Redis connections during %s",
+    async (mode) => {
+      const existing = await rq.getRedisCLI();
+      const control = await existing.duplicate().connect();
+      const name = uniqueQueue("close-connections");
+      if (mode === "initial connection") {
+        await rq.close();
+        rq = new ReliableQueue(redisConfig);
+      } else {
+        await existing.executeIsolated((cli) => cli.clientSetName(name));
+      }
+      const clientIds = async () => new Set(
+        String(await control.sendCommand(["CLIENT", "LIST"]))
+          .trim().split("\n").map((line) => line.split(" ")[0])
+      );
+      const initialIds = await clientIds();
+      if (mode !== "initial connection") {
+        const id = await existing.clientId();
+        initialIds.delete(`id=${id}`);
+      }
+      const connect = net.connect;
+      let socket: net.Socket | undefined;
+      let release = () => {};
+      let lookupStarted = false;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const delayedConnect = jest.spyOn(net, "connect").mockImplementationOnce(
+        (options: net.NetConnectOpts | string) => {
+          if (typeof options === "string" || !("port" in options)) {
+            throw new Error("Expected Redis TCP connection options");
+          }
+          const host = options.host ?? "localhost";
+          socket = connect({
+            ...options,
+            host: "rrq-test.invalid",
+            autoSelectFamily: false,
+            lookup: (_host, lookupOptions, callback) => {
+              lookupStarted = true;
+              void gate.then(() => {
+                if (mode === "failed reconnect") callback(new Error("Simulated lookup failure"), "", 4);
+                else lookup(host, lookupOptions, callback);
+              });
+            },
+          });
+          return socket;
+        }
+      );
+
+      try {
+        const connection = mode === "initial connection"
+          ? rq.getRedisCLI().catch((error: unknown) => error)
+          : control.sendCommand(["CLIENT", "KILL", "ID", String(await existing.clientId())]);
+        await waitUntil(() => lookupStarted, { timeoutMs: 2000, intervalMs: 5 });
+        const close = rq.close();
+        let resolved = false;
+        void close.then(() => { resolved = true; });
+        await sleep(10);
+        expect(resolved).toBe(false);
+        release();
+        await close;
+        await connection;
+        const connections = () => control.sendCommand(["CLIENT", "LIST"]);
+        await waitUntil(async () =>
+          !String(await connections()).includes(`name=${name} `) &&
+          [...await clientIds()].every((id) => initialIds.has(id)),
+          { timeoutMs: 2000 }
+        );
+        expect(socket?.destroyed).toBe(true);
+      } finally {
+        release();
+        socket?.destroy();
+        delayedConnect.mockRestore();
+        await control.disconnect();
+      }
+    }
+  );
+
+  it("shares the close promise while waiting for an isolated connection", async () => {
+    const cli = await rq.getRedisCLI();
+    const name = uniqueQueue("isolated-close");
+    const control = await cli.duplicate().connect();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let inUse = false;
+    const isolated = cli.executeIsolated(async (client) => {
+      await client.clientSetName(name);
+      inUse = true;
+      await gate;
+    });
+    try {
+      await waitUntil(() => inUse);
+      const first = rq.close();
+      const second = rq.close();
+      expect(first).toBe(second);
+      let resolved = false;
+      void second.then(() => { resolved = true; });
+      await sleep(10);
+      expect(resolved).toBe(false);
+      release();
+      await Promise.all([isolated, first, second]);
+      await waitUntil(async () =>
+        !String(await control.sendCommand(["CLIENT", "LIST"])).includes(`name=${name} `),
+        { timeoutMs: 2000 }
+      );
+    } finally {
+      release();
+      await isolated;
+      await control.disconnect();
+    }
   });
 
   it("retries startup when an ACK read fails and a transfer reply is lost", async () => {

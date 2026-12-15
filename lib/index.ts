@@ -1,4 +1,5 @@
-import { createClient, RedisClientType } from "redis";
+import { RedisClientType } from "redis";
+import { createRedisClient } from "./redis-client";
 import { luaScript, renewAck } from "./lua-script";
 import { setTimeout } from "timers/promises";
 import { ReliableQueueCluster } from "./worker";
@@ -25,6 +26,7 @@ export class ReliableQueue {
   #redisCli?: RedisClientType<any, any, any>;
   #redisConnecting?: Promise<unknown>;
   #closed = false;
+  #closing?: Promise<void>;
   #ackSuffix = "-ack";
   #listeners: Map<string, ReliableQueueListener<any>> = new Map<
     string,
@@ -50,17 +52,10 @@ export class ReliableQueue {
   }
 
   private createRedisClient() {
-    const cli = createClient({
+    const cli = createRedisClient({
       url: this.config.url,
       password: this.config.password,
-      socket: {
-        connectTimeout: 1000,
-        reconnectStrategy: (retries, cause) => {
-          if (this.#closed) return false;
-          logger("Redis reconnecting", { retries, cause });
-          return Math.min(retries * 50, 10000);
-        },
-      },
+      socket: { connectTimeout: 1000 },
     });
 
     cli.on("connect", () => {
@@ -315,9 +310,16 @@ export class ReliableQueue {
     await cli.del(params.key);
   }
 
-  async close() {
+  close() {
     this.#closed = true;
+    return (this.#closing ??= this.disconnectRedis());
+  }
+
+  private async disconnectRedis() {
     for (const listener of this.#listeners.values()) listener.stop();
+    const connecting = this.#redisConnecting;
     if (this.#redisCli?.isOpen) await this.#redisCli.disconnect();
+    // A failed initial connection is also observed by its original callers.
+    await connecting?.catch(() => {});
   }
 }
