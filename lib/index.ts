@@ -3,7 +3,7 @@ import { createRedisClient } from "./redis-client";
 import { luaScript, renewAck } from "./lua-script";
 import { setTimeout } from "timers/promises";
 import { ReliableQueueCluster } from "./worker";
-import { ReliableQueueListener } from "./listener";
+import { JOB_TIMEOUT_CLEANUP_MS, ReliableQueueListener } from "./listener";
 import { logger } from "./logger";
 import {
   CreateReliableQueueDTO,
@@ -161,7 +161,9 @@ export class ReliableQueue {
         yield {
           message,
           renew: async () => {
-            const expiresAt = (Date.now() + params.messageTimeoutMilliseconds).toFixed();
+            const expiresAt = (
+              Date.now() + params.messageTimeoutMilliseconds + JOB_TIMEOUT_CLEANUP_MS
+            ).toFixed();
             const renewed = await cli.eval(renewAck, {
               keys: [ackList],
               arguments: [ackEntry, expiresAt + "|" + message, ackListExpireTime],

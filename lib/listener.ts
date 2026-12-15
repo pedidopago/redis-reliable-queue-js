@@ -3,6 +3,8 @@ import { ListenParamsDTO, PopMessageResponseDTO } from "./types";
 import { ReliableQueueCluster } from "./worker";
 import { setTimeout as sleep } from "timers/promises";
 
+export const JOB_TIMEOUT_CLEANUP_MS = 1000;
+
 type ReliableQueueListenerParamsDTO<MessageType> = {
   config: ListenParamsDTO<MessageType>;
   cluster: ReliableQueueCluster;
@@ -159,8 +161,8 @@ export class ReliableQueueListener<MessageType> {
     try {
       await Promise.race([
         Promise.all([report(), acknowledge()]),
-        sleep(1000, undefined, { signal: controller.signal }).then(() => {
-          this.logError("Job timeout cleanup exceeded 1000 ms", error);
+        sleep(JOB_TIMEOUT_CLEANUP_MS, undefined, { signal: controller.signal }).then(() => {
+          this.logError(`Job timeout cleanup exceeded ${JOB_TIMEOUT_CLEANUP_MS} ms`, error);
         }),
       ]);
     } finally {
@@ -215,7 +217,10 @@ export class ReliableQueueListener<MessageType> {
           });
           if (renewed === undefined || signal.aborted) return;
           if (!renewed) {
-            logger("Job skipped after losing its ACK entry", { queueName: this.params.config.queueName });
+            const { queueName } = this.params.config;
+            const reason = "Job skipped after losing its ACK entry";
+            logger(reason, { queueName });
+            console.warn(`[${queueName}] ${reason}`);
             return;
           }
           try {

@@ -344,6 +344,7 @@ describe("ReliableQueue (integration)", () => {
 
   it.each([false, true])("renews a waiting job and its ACK list TTL or skips a lost ACK (lost: %s)", async (lost) => {
     const queueName = uniqueQueue("renew-at-start");
+    const messageTimeoutMilliseconds = 60_000;
     const ackList = queueName + "-ack";
     const cli = await rq.getRedisCLI();
     const started: number[] = [];
@@ -355,6 +356,7 @@ describe("ReliableQueue (integration)", () => {
     baseListen<number>({
       queueName,
       workers: 1,
+      messageTimeoutMilliseconds,
       job: async ({ message }) => {
         started.push(message);
         await (message === 1 ? first : second);
@@ -371,6 +373,7 @@ describe("ReliableQueue (integration)", () => {
       } else {
         expect(await cli.pExpire(ackList, 2000)).toBe(true);
       }
+      const beforeRenewal = Date.now();
       finishFirst();
       if (lost) {
         // The job may only start after the replacement is popped and reserved.
@@ -381,7 +384,9 @@ describe("ReliableQueue (integration)", () => {
         await waitUntil(() => started.length === 2);
         const renewed = await cli.lIndex(ackList, 0);
         expect(renewed).toMatch(/^\d+\|2$/);
-        expect(Number(renewed?.split("|")[0])).toBeGreaterThan(Number(waiting.split("|")[0]));
+        const expiresAt = Number(renewed?.split("|")[0]);
+        expect(expiresAt).toBeGreaterThanOrEqual(beforeRenewal + messageTimeoutMilliseconds + 1000);
+        expect(expiresAt).toBeLessThanOrEqual(Date.now() + messageTimeoutMilliseconds + 1000);
         expect(await cli.pTTL(ackList)).toBeGreaterThan(redisConfig.listExpirationInMinutes * 60_000 - 2000);
       }
     } finally {
