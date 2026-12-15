@@ -164,7 +164,7 @@ export class ReliableQueue {
             const expiresAt = (Date.now() + params.messageTimeoutMilliseconds).toFixed();
             const renewed = await cli.eval(renewAck, {
               keys: [ackList],
-              arguments: [ackEntry, expiresAt + "|" + message],
+              arguments: [ackEntry, expiresAt + "|" + message, ackListExpireTime],
             });
             if (typeof renewed !== "string") return false;
             ackEntry = renewed;

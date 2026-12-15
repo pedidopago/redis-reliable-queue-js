@@ -1,8 +1,7 @@
 export const renewAck = `
-local ttl = redis.call("pttl", KEYS[1])
 if redis.call("lrem", KEYS[1], 1, ARGV[1]) == 0 then return nil end
 redis.call("rpush", KEYS[1], ARGV[2])
-if ttl >= 0 then redis.call("pexpire", KEYS[1], ttl) end
+redis.call("expire", KEYS[1], tonumber(ARGV[3]))
 return ARGV[2]
 `;
 

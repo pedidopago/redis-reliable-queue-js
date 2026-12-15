@@ -342,7 +342,7 @@ describe("ReliableQueue (integration)", () => {
     await waitUntil(async () => started.length === 5 && await cli.lLen(queueName + "-ack") === 0);
   });
 
-  it.each([false, true])("renews a waiting job at start or skips a lost ACK (lost: %s)", async (lost) => {
+  it.each([false, true])("renews a waiting job and its ACK list TTL or skips a lost ACK (lost: %s)", async (lost) => {
     const queueName = uniqueQueue("renew-at-start");
     const ackList = queueName + "-ack";
     const cli = await rq.getRedisCLI();
@@ -368,6 +368,8 @@ describe("ReliableQueue (integration)", () => {
       if (lost) {
         await cli.lRem(ackList, 1, waiting);
         await pushAll(queueName, [2]);
+      } else {
+        expect(await cli.pExpire(ackList, 2000)).toBe(true);
       }
       finishFirst();
       if (lost) {
@@ -380,7 +382,7 @@ describe("ReliableQueue (integration)", () => {
         const renewed = await cli.lIndex(ackList, 0);
         expect(renewed).toMatch(/^\d+\|2$/);
         expect(Number(renewed?.split("|")[0])).toBeGreaterThan(Number(waiting.split("|")[0]));
-        expect(await cli.pTTL(ackList)).toBeGreaterThan(0);
+        expect(await cli.pTTL(ackList)).toBeGreaterThan(redisConfig.listExpirationInMinutes * 60_000 - 2000);
       }
     } finally {
       finishFirst();
