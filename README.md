@@ -57,20 +57,24 @@ jobs. When `getMutex` is configured, the listener may hold one additional
 message while it waits for the worker that can take its key.
 
 Redis reserves the message in the ACK list on pop. At job start, the worker
-renews that reservation for a full `messageTimeoutMilliseconds` visibility
-window and resets the ACK list TTL to `listExpirationInMinutes`.
-If another consumer has already recovered the reservation, the
-worker skips its queued copy. Use the same visibility timeout across
-consumers of a queue.
+renews that reservation for `messageTimeoutMilliseconds` plus one second for
+timeout cleanup and resets the ACK list TTL to `listExpirationInMinutes`.
+If the ACK entry is missing, the worker skips its queued copy and logs a
+warning. Use the same visibility timeout across consumers of a queue.
 
 Set `ackListLimit` on the `ReliableQueue` constructor to configure the Redis
 ACK list limit. It defaults to `1000`. A full ACK list pauses pops from the
-main queue while expired reservations remain eligible for recovery.
+main queue while expired reservations remain eligible for recovery. In
+`metrics().queues`, `waitingAck >= ackListLimit` with `size > 0` indicates that
+the ACK limit is pausing consumption. The pop returns empty and `lastPopAt`
+keeps advancing.
 **When upgrading from 2.4.2**, `rq.listen()` now throws if its effective
 `workers × (1 + maxQueuedJobsPerWorker)` exceeds `ackListLimit`. Version 2.4.2
 accepted these configurations but could silently discard ACK entries when
-trimming the list. Before upgrading, increase `ackListLimit` or reduce `workers`
-or `maxQueuedJobsPerWorker` to fit the limit. Size the limit for the sum of all
+trimming the list. During a rolling upgrade, fit `workers` and
+`maxQueuedJobsPerWorker` within the limit. Raise `ackListLimit` above `1001` only
+after all consumers of the queue are on 2.5, because 2.4 consumers still run
+`LTRIM 0 1000`. Size the limit for the sum of all
 consumers of the same queue across processes and pods, including any extra message
 held while waiting for a mutex. Use the same limit across those consumers.
 
@@ -111,9 +115,9 @@ held while waiting for a mutex. Use the same limit across those consumers.
 - Jobs without a mutex wait in a shared FIFO bounded by `workers × maxQueuedJobsPerWorker`.
 - **Upgrade to 2.5.0.** `listen()` now rejects `workers × (1 + maxQueuedJobsPerWorker)`
   above `ackListLimit` (default `1000`). In 2.4.2 these configurations could
-  silently lose ACK entries through list trimming. Before upgrading, raise
-  `ackListLimit` for the combined capacity of all consumers of the queue or reduce
-  `workers` or `maxQueuedJobsPerWorker` to fit. See [Worker queue limit](#worker-queue-limit).
+  silently lose ACK entries through list trimming. During a rolling upgrade,
+  keep `ackListLimit` at or below `1001` until all consumers of the queue are on
+  2.5. See [Worker queue limit](#worker-queue-limit).
 
 For a liveness check, set a deadline for collecting Redis metrics and allow a
 grace period on startup. Choose a threshold that accounts for the empty poll
