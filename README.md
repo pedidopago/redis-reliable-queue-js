@@ -58,17 +58,26 @@ message while it waits for the worker that can take its key.
 
 Redis reserves the message in the ACK list on pop. At job start, the worker
 renews that reservation for a full `messageTimeoutMilliseconds` visibility
-window. If another consumer has already recovered the reservation, the
+window and resets the ACK list TTL to `listExpirationInMinutes`.
+If another consumer has already recovered the reservation, the
 worker skips its queued copy. Use the same visibility timeout across
 consumers of a queue.
 
 Set `ackListLimit` on the `ReliableQueue` constructor to configure the Redis
 ACK list limit. It defaults to `1000`. A full ACK list pauses pops from the
 main queue while expired reservations remain eligible for recovery.
-`rq.listen()` throws if its effective `workers × (1 + maxQueuedJobsPerWorker)`
-exceeds the configured limit. Size the limit for the sum of all consumers
-of the same queue across processes and pods, including any extra message
+**When upgrading from 2.4.2**, `rq.listen()` now throws if its effective
+`workers × (1 + maxQueuedJobsPerWorker)` exceeds `ackListLimit`. Version 2.4.2
+accepted these configurations but could silently discard ACK entries when
+trimming the list. Before upgrading, increase `ackListLimit` or reduce `workers`
+or `maxQueuedJobsPerWorker` to fit the limit. Size the limit for the sum of all
+consumers of the same queue across processes and pods, including any extra message
 held while waiting for a mutex. Use the same limit across those consumers.
+
+### Known limitations
+
+- After a crash, a waiting job can be recovered before a previously running job with the same mutex key.
+- `close()` can remain pending if Redis accepts the TCP connection and never responds to `AUTH`.
 
 ## Changelog
 
@@ -99,9 +108,12 @@ held while waiting for a mutex. Use the same limit across those consumers.
   successful Redis pop, even on an empty queue), `listenerAlive` (whether the
   listener is running outside restart backoff), and `restarts` (the number of
   restarts). `lastPopAt` is absent until the first successful poll.
-- Jobs without a mutex wait in a shared FIFO bounded by
-  `workers × maxQueuedJobsPerWorker`. Configure `ackListLimit` for the combined
-  capacity of consumers listening to the same Redis queue.
+- Jobs without a mutex wait in a shared FIFO bounded by `workers × maxQueuedJobsPerWorker`.
+- **Upgrade to 2.5.0.** `listen()` now rejects `workers × (1 + maxQueuedJobsPerWorker)`
+  above `ackListLimit` (default `1000`). In 2.4.2 these configurations could
+  silently lose ACK entries through list trimming. Before upgrading, raise
+  `ackListLimit` for the combined capacity of all consumers of the queue or reduce
+  `workers` or `maxQueuedJobsPerWorker` to fit. See [Worker queue limit](#worker-queue-limit).
 
 For a liveness check, set a deadline for collecting Redis metrics and allow a
 grace period on startup. Choose a threshold that accounts for the empty poll
