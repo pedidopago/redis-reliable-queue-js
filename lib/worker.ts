@@ -5,6 +5,7 @@ type ReliableQueueWorkerParamsDTO = {
   id: string;
   mutexKey?: string;
   eventEmitter: EventEmitter;
+  nextUnkeyedJob: () => Function | undefined;
 };
 
 export type ReliableQueueWorkerData = {
@@ -19,17 +20,20 @@ class ReliableQueueWorker {
   #isRunning = false;
   #mutexKey?: string;
   #eventEmitter: EventEmitter;
+  #nextUnkeyedJob: ReliableQueueWorkerParamsDTO["nextUnkeyedJob"];
 
   constructor(params: ReliableQueueWorkerParamsDTO) {
     this.#id = params.id;
     this.#mutexKey = params.mutexKey;
     this.#eventEmitter = params.eventEmitter;
+    this.#nextUnkeyedJob = params.nextUnkeyedJob;
   }
 
   private getJob(): Function | undefined {
     const job = this.#jobs.shift();
     if (job) return job;
-    return undefined;
+    this.#mutexKey = undefined;
+    return this.#nextUnkeyedJob();
   }
 
   run() {
@@ -112,10 +116,12 @@ type AddJobParamsDTO = {
 type ReliableQueueClusterData = {
   clusterId: string;
   workers: ReliableQueueWorkerData[];
+  queuedUnkeyedJobs: number;
 };
 export class ReliableQueueCluster {
   #clusterId: string;
   #workers: ReliableQueueWorker[] = [];
+  #unkeyedJobs: Function[] = [];
   #eventEmitter: EventEmitter;
   #maxQueuedJobsPerWorker: number;
 
@@ -137,6 +143,7 @@ export class ReliableQueueCluster {
         new ReliableQueueWorker({
           id: i.toString(),
           eventEmitter: this.#eventEmitter,
+          nextUnkeyedJob: () => this.#unkeyedJobs.shift(),
         })
       );
     }
@@ -174,28 +181,23 @@ export class ReliableQueueCluster {
       }
     }
 
-    let workerWithShortestQueue: ReliableQueueWorker | undefined;
-    for (const worker of this.#workers) {
-      if (worker.mutexKey !== undefined) continue;
-      if (!worker.isRunning) return worker;
-      if (
-        mutexKey === undefined &&
-        worker.queuedJobs < this.#maxQueuedJobsPerWorker &&
-        (!workerWithShortestQueue || worker.queuedJobs < workerWithShortestQueue.queuedJobs)
-      ) {
-        workerWithShortestQueue = worker;
-      }
-    }
-    return workerWithShortestQueue;
+    return this.#workers.find((worker) => !worker.isRunning);
+  }
+
+  private hasQueueSlot() {
+    const keyedJobs = this.#workers.reduce((total, worker) => total + worker.queuedJobs, 0);
+    return this.#unkeyedJobs.length + keyedJobs <
+      this.#workers.length * this.#maxQueuedJobsPerWorker;
   }
 
   async waitForUnkeyedWorker(signal: AbortSignal): Promise<void> {
-    while (!signal.aborted && !this.findAvailableWorker()) {
+    while (!signal.aborted && !this.hasQueueSlot()) {
       await this.waitForWorkerSlot(signal);
     }
   }
 
   discardQueuedJobs() {
+    this.#unkeyedJobs.length = 0;
     for (const worker of this.#workers) worker.discardQueuedJobs();
   }
 
@@ -207,7 +209,12 @@ export class ReliableQueueCluster {
 
     while (!params.signal?.aborted) {
       const worker = this.findAvailableWorker(params.mutexKey);
-      if (worker) {
+      if (params.mutexKey === undefined && (worker || this.hasQueueSlot())) {
+        this.#unkeyedJobs.push(params.job);
+        worker?.run();
+        return;
+      }
+      if (worker && (!worker.isRunning || this.hasQueueSlot())) {
         worker.addJob(params.job);
         if (!worker.isRunning) {
           worker.mutexKey = params.mutexKey;
@@ -227,6 +234,7 @@ export class ReliableQueueCluster {
     return {
       clusterId: this.#clusterId,
       workers: this.#workers.map((worker) => worker.toJSON()),
+      queuedUnkeyedJobs: this.#unkeyedJobs.length,
     };
   }
 }

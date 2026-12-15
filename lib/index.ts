@@ -1,5 +1,5 @@
 import { createClient, RedisClientType } from "redis";
-import { luaScript } from "./lua-script";
+import { luaScript, renewAck } from "./lua-script";
 import { setTimeout } from "timers/promises";
 import { ReliableQueueCluster } from "./worker";
 import { ReliableQueueListener } from "./listener";
@@ -161,11 +161,22 @@ export class ReliableQueue {
       });
 
       if (result) {
+        const message = String(result);
+        let ackEntry = expireTime + "|" + message;
         yield {
-          message: String(result),
+          message,
+          renew: async () => {
+            const expiresAt = (Date.now() + params.messageTimeoutMilliseconds).toFixed();
+            const renewed = await cli.eval(renewAck, {
+              keys: [ackList],
+              arguments: [ackEntry, expiresAt + "|" + message],
+            });
+            if (typeof renewed !== "string") return false;
+            ackEntry = renewed;
+            return true;
+          },
           ack: async () => {
-            const arkMessage = expireTime + "|" + String(result);
-            await cli.lRem(ackList, 1, arkMessage);
+            await cli.lRem(ackList, 1, ackEntry);
           },
           isEmpty: false,
         };
@@ -176,6 +187,7 @@ export class ReliableQueue {
       yield {
         isEmpty: true,
         message: "",
+        renew: async () => false,
         ack: async () => {},
       };
     }
@@ -196,7 +208,7 @@ export class ReliableQueue {
       const size = await cli.lLen(queueName);
       const ackList = queueName + this.#ackSuffix;
       const waitingAck = await cli.lLen(ackList);
-      const workers = listener.cluster.toJSON().workers;
+      const { workers, queuedUnkeyedJobs } = listener.cluster.toJSON();
       const runningWorkers = workers.filter((w) => w.isRunning);
 
       metrics.queues.push({
@@ -205,6 +217,7 @@ export class ReliableQueue {
         workers: runningWorkers,
         workersRunning: runningWorkers.length,
         workersLength: workers.length,
+        queuedUnkeyedJobs,
         waitingAck,
         ...listener.health,
       });

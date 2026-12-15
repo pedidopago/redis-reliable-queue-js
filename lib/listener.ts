@@ -169,7 +169,7 @@ export class ReliableQueueListener<MessageType> {
   }
 
   private async consume(signal: AbortSignal): Promise<void> {
-    for await (const { ack, isEmpty, message } of this.params.messagePopper(signal)) {
+    for await (const { ack, renew, isEmpty, message } of this.params.messagePopper(signal)) {
       if (signal.aborted) return;
       this.lastPopAt = Date.now();
       this.backoff = 1000;
@@ -210,6 +210,14 @@ export class ReliableQueueListener<MessageType> {
         }
 
         const job = async () => {
+          const renewed = await renew().catch((error: unknown) => {
+            this.logError("Message visibility renewal failed", error);
+          });
+          if (renewed === undefined || signal.aborted) return;
+          if (!renewed) {
+            logger("Job skipped after losing its ACK entry", { queueName: this.params.config.queueName });
+            return;
+          }
           try {
             logger("Job started", {
               queueName: this.params.config.queueName,

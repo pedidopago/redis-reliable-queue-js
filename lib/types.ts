@@ -17,6 +17,7 @@ export type PushMessageParamsDTO = {
 export type PopMessageResponseDTO = {
   message: string;
   ack: () => Promise<void>;
+  renew: () => Promise<boolean>;
   isEmpty: boolean;
 };
 
@@ -45,7 +46,7 @@ export type ListenParamsDTO<MessageType> = {
   transform?: (message: string) => Promise<MessageType>;
   validate?: (message: MessageType) => Promise<boolean>;
   queueEmptyHandler?: () => Promise<void>;
-  getMutex?: (message: MessageType) => string | Promise<string>;
+  getMutex?: (message: MessageType) => string | undefined | Promise<string | undefined>;
 };
 
 export type MetricsQueueDTO = {
@@ -54,6 +55,7 @@ export type MetricsQueueDTO = {
   workers: ReliableQueueWorkerData[];
   workersRunning: number;
   workersLength: number;
+  queuedUnkeyedJobs: number;
   waitingAck: number;
   /** Epoch milliseconds of the last successful pop, including empty polls. */
   lastPopAt?: number;

@@ -275,7 +275,7 @@ describe("ReliableQueue (integration)", () => {
     try {
       await waitUntil(async () => {
         const [queue] = (await rq.metrics()).queues;
-        return queue.workers[0]?.jobsLength === expected;
+        return queue.queuedUnkeyedJobs === expected;
       }, { timeoutMs: 2000 });
       await sleep(100);
       expect(seen).toEqual([0]);
@@ -304,6 +304,87 @@ describe("ReliableQueue (integration)", () => {
       .toThrow(/workers \* \(1 \+ maxQueuedJobsPerWorker\).*ACK list limit of 1000/);
     expect(() => baseListen({ ...options, maxQueuedJobsPerWorker: 499 }))
       .not.toThrow();
+  });
+
+  it.each([false, true])("takes the oldest unkeyed job when a worker becomes free (mixed: %s)", async (mixed) => {
+    const queueName = uniqueQueue("shared-worker-queue");
+    await pushAll(queueName, [1, 2, 3, 4, 5]);
+    const started: number[] = [];
+    const finish: (() => void)[] = [];
+    const jobs = [1, 2, 3, 4, 5].map((id) => new Promise<void>((resolve) => { finish[id] = resolve; }));
+    const cli = await rq.getRedisCLI();
+
+    baseListen<number>({
+      queueName,
+      workers: 2,
+      getMutex: mixed ? (id) => id === 2 || id === 4 ? "serial" : undefined : undefined,
+      job: async ({ message }) => {
+        started.push(message);
+        await jobs[message - 1];
+      },
+    });
+    try {
+      await waitUntil(async () => await cli.lLen(queueName + "-ack") >= 4);
+      finish[2]();
+      await waitUntil(() => started.length >= 3);
+      if (mixed) {
+        expect(started).toEqual([1, 2, 4]);
+        finish[4]();
+        await waitUntil(() => started.length >= 4);
+      }
+      expect(started).toEqual(mixed ? [1, 2, 4, 3] : [1, 2, 3]);
+    } finally {
+      finish.forEach((resolve) => resolve());
+    }
+    await waitUntil(async () => started.length === 5 && await cli.lLen(queueName + "-ack") === 0);
+  });
+
+  it.each([false, true])("renews a waiting job at start or skips a lost ACK (lost: %s)", async (lost) => {
+    const queueName = uniqueQueue("renew-at-start");
+    const ackList = queueName + "-ack";
+    const cli = await rq.getRedisCLI();
+    const started: number[] = [];
+    let finishFirst = () => {};
+    let finishSecond = () => {};
+    const first = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const second = new Promise<void>((resolve) => { finishSecond = resolve; });
+    await pushAll(queueName, [1, 2]);
+    baseListen<number>({
+      queueName,
+      workers: 1,
+      job: async ({ message }) => {
+        started.push(message);
+        await (message === 1 ? first : second);
+      },
+    });
+    try {
+      await waitUntil(async () => started.length === 1 && await cli.lLen(ackList) === 2);
+      const waiting = await cli.lIndex(ackList, 1);
+      if (!waiting) throw new Error("Missing queued ACK");
+      await sleep(30);
+      if (lost) {
+        await cli.lRem(ackList, 1, waiting);
+        await pushAll(queueName, [2]);
+      }
+      finishFirst();
+      if (lost) {
+        // The job may only start after the replacement is popped and reserved.
+        await waitUntil(() => started.length === 2);
+        expect(await cli.lLen(queueName)).toBe(0);
+        expect(await cli.lLen(ackList)).toBe(1);
+      } else {
+        await waitUntil(() => started.length === 2);
+        const renewed = await cli.lIndex(ackList, 0);
+        expect(renewed).toMatch(/^\d+\|2$/);
+        expect(Number(renewed?.split("|")[0])).toBeGreaterThan(Number(waiting.split("|")[0]));
+        expect(await cli.pTTL(ackList)).toBeGreaterThan(0);
+      }
+    } finally {
+      finishFirst();
+      finishSecond();
+    }
+    await waitUntil(async () => await cli.lLen(ackList) === 0);
+    expect(started).toEqual([1, 2]);
   });
 
   it("applies a custom ACK limit locally and to the shared Redis list", async () => {
@@ -357,7 +438,7 @@ describe("ReliableQueue (integration)", () => {
       });
       await waitUntil(async () => {
         const [queue] = (await rq.metrics()).queues;
-        return queue.workers[0]?.jobsLength === 1;
+        return queue.queuedUnkeyedJobs === 1;
       }, { timeoutMs: 2000 });
       expect(started).toEqual([1]);
       await rq.close();
@@ -665,5 +746,6 @@ describe("ReliableQueue (integration)", () => {
     const q = m.queues.find((x) => x.name === queueName);
     expect(q).toBeDefined();
     expect(q!.workersLength).toBe(2);
+    await waitUntil(async () => (await rq.metrics()).queues[0].waitingAck === 0);
   });
 });
