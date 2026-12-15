@@ -101,8 +101,14 @@ export class ReliableQueueListener<MessageType> {
         reject(error);
         controller.abort(error);
       };
-      // Node clamps timer delays above a signed 32-bit integer to 1 ms.
-      timer = setTimeout(expire, Math.min(timeoutMs, 2_147_483_647));
+      const startedAt = process.hrtime();
+      const schedule = () => {
+        const [seconds, nanoseconds] = process.hrtime(startedAt);
+        const remaining = timeoutMs - (seconds * 1000 + nanoseconds / 1_000_000);
+        if (remaining <= 0) expire();
+        else timer = setTimeout(schedule, Math.min(Math.ceil(remaining), 2_147_483_647));
+      };
+      schedule();
     });
 
     try {
