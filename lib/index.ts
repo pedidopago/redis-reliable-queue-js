@@ -14,8 +14,6 @@ import {
 
 export { JobTimeoutError } from "./listener";
 
-const ACK_LIST_LIMIT = 1000;
-
 const restoreAck = `
   if redis.call("LINDEX", KEYS[2], ARGV[1]) == ARGV[2] then
     redis.call(ARGV[3], KEYS[1], ARGV[4])
@@ -33,6 +31,7 @@ export class ReliableQueue {
     ReliableQueueListener<any>
   >();
   #listExpirationInMinutes: number;
+  #ackListLimit: number;
 
   private async redisCliRef(): Promise<RedisClientType<any, any, any>> {
     if (this.#closed) throw new Error("ReliableQueue is closed");
@@ -91,6 +90,10 @@ export class ReliableQueue {
   }
 
   constructor(private readonly config: CreateReliableQueueDTO) {
+    this.#ackListLimit = config.ackListLimit ?? 1000;
+    if (!Number.isSafeInteger(this.#ackListLimit) || this.#ackListLimit < 1) {
+      throw new Error("ackListLimit must be a positive safe integer");
+    }
     this.#listExpirationInMinutes = Number(
       (config.listExpirationInMinutes * 60).toFixed()
     );
@@ -152,7 +155,7 @@ export class ReliableQueue {
           expireTime,
           ackListExpireTime,
           popCommand,
-          ACK_LIST_LIMIT.toString(),
+          this.#ackListLimit.toString(),
         ],
       });
 
@@ -234,10 +237,10 @@ export class ReliableQueue {
       1,
       Math.ceil(params.maxQueuedJobsPerWorker ?? 1)
     );
-    if (Math.ceil(params.workers) * (1 + maxQueuedJobsPerWorker) > ACK_LIST_LIMIT) {
+    if (Math.ceil(params.workers) * (1 + maxQueuedJobsPerWorker) > this.#ackListLimit) {
       throw new Error(
         `Queue "${params.queueName}": workers * (1 + maxQueuedJobsPerWorker) ` +
-          `must not exceed the Redis ACK list limit of ${ACK_LIST_LIMIT}`
+          `must not exceed the Redis ACK list limit of ${this.#ackListLimit}`
       );
     }
 

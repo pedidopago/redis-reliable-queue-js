@@ -5,6 +5,8 @@ export type CreateReliableQueueDTO = {
   leftPush: boolean;
   password?: string;
   listExpirationInMinutes: number;
+  /** Maximum number of ACK entries per Redis queue. Defaults to 1000. */
+  ackListLimit?: number;
 };
 
 export type PushMessageParamsDTO = {

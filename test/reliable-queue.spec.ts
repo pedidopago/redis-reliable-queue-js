@@ -306,6 +306,38 @@ describe("ReliableQueue (integration)", () => {
       .not.toThrow();
   });
 
+  it("applies a custom ACK limit locally and to the shared Redis list", async () => {
+    await rq.close();
+    rq = new ReliableQueue({
+      url: REDIS_URL,
+      password: REDIS_PASSWORD,
+      leftPush: true,
+      listExpirationInMinutes: 60,
+      ackListLimit: 2,
+    });
+    const queueName = uniqueQueue("shared-ack-capacity");
+    const ackList = queueName + "-ack";
+    const onEmpty = jest.fn(async () => {});
+    const job = jest.fn(async () => {});
+    expect(() => baseListen({ queueName, job, workers: 2 })).toThrow(/ACK list limit of 2/);
+    baseListen({ queueName, job, workers: 1, queueEmptyHandler: onEmpty });
+    await waitUntil(() => onEmpty.mock.calls.length > 0);
+
+    const cli = await rq.getRedisCLI();
+    const expires = Date.now() + 60_000;
+    const existing = [`${expires}|1`, `${expires}|2`];
+    await cli.rPush(ackList, existing);
+    const polls = onEmpty.mock.calls.length;
+    await pushAll(queueName, [3]);
+    await waitUntil(() => onEmpty.mock.calls.length > polls);
+    expect(await cli.lRange(queueName, 0, -1)).toEqual(["3"]);
+    expect(await cli.lRange(ackList, 0, -1)).toEqual(existing);
+
+    await cli.lPop(ackList);
+    await waitUntil(async () => job.mock.calls.length === 1 && await cli.lLen(ackList) === 1);
+    expect(await cli.lRange(ackList, 0, -1)).toEqual([existing[1]]);
+  });
+
   it("discards jobs still queued at close and recovers them from Redis", async () => {
     const queueName = uniqueQueue("close-with-queued-job");
     const ackList = queueName + "-ack";

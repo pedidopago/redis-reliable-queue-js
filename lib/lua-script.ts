@@ -56,12 +56,13 @@ end
 
 -- ack is clear; get from the main list
 
+if redis.call("llen", acknowledged_list) >= ack_list_limit then return nil end
+
 local element = redis.call(pop_command, list_name)
 if element then
     local prefix = item_expiration_timestamp_str .. "|"
     redis.call("rpush", acknowledged_list, prefix .. element)
     redis.call("expire", acknowledged_list, list_expiration_time)
-    redis.call("ltrim", acknowledged_list, 0, ack_list_limit)
     return element
 end
 return nil
