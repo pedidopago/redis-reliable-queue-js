@@ -521,6 +521,23 @@ describe("ReliableQueue (integration)", () => {
     }
   });
 
+  it("shares a new Redis client after a manual disconnect and resumes listening", async () => {
+    const queueName = uniqueQueue("manual-disconnect");
+    const onEmpty = jest.fn(async () => {});
+    const job = jest.fn(async () => {});
+    baseListen({ queueName, job, workers: 1, queueEmptyHandler: onEmpty });
+    await waitUntil(() => onEmpty.mock.calls.length > 0);
+
+    const previous = await rq.getRedisCLI();
+    await previous.disconnect();
+    const [first, second] = await Promise.all([rq.getRedisCLI(), rq.getRedisCLI()]);
+    expect(first).not.toBe(previous);
+    expect(first).toBe(second);
+    expect(first.isReady).toBe(true);
+    await pushAll(queueName, [1]);
+    await waitUntil(async () => job.mock.calls.length === 1 && await first.lLen(queueName + "-ack") === 0);
+  });
+
   it("retries startup when an ACK read fails and a transfer reply is lost", async () => {
     const queueName = uniqueQueue("retry-startup");
     const cli = await rq.getRedisCLI();

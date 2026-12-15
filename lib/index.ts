@@ -36,8 +36,8 @@ export class ReliableQueue {
   private async redisCliRef(): Promise<RedisClientType<any, any, any>> {
     if (this.#closed) throw new Error("ReliableQueue is closed");
 
-    const cli = this.#redisCli ?? this.createRedisClient();
-    if (!this.#redisCli) {
+    if (!this.#redisConnecting && !this.#redisCli?.isOpen) {
+      const cli = this.createRedisClient();
       this.#redisCli = cli;
       this.#redisConnecting = cli.connect().finally(() => {
         this.#redisConnecting = undefined;
@@ -45,7 +45,8 @@ export class ReliableQueue {
     }
     await this.#redisConnecting;
     if (this.#closed) throw new Error("ReliableQueue is closed");
-    return cli;
+    if (!this.#redisCli?.isOpen) throw new Error("Redis client is not open");
+    return this.#redisCli;
   }
 
   private createRedisClient() {
