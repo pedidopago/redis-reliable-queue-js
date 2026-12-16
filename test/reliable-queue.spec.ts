@@ -539,39 +539,22 @@ describe("ReliableQueue (integration)", () => {
     expect(await cli.lLen(queueName + "-ack")).toBe(0);
   });
 
-  it("redelivers after the visibility timeout with the job timeout disabled", async () => {
-    // Timestamps used to be frozen at process start, which permanently disabled
-    // the Lua ACK-recovery path: an unacked (slow/crashed) message was never
-    // redelivered. Now that `now` advances per iteration, a job that runs
-    // longer than messageTimeoutMilliseconds is redelivered (at-least-once).
+  it("recovers an abandoned ACK after its deadline while polling", async () => {
     const queueName = uniqueQueue("visibility-timeout");
-    await pushAll(queueName, [{ id: 1 }]);
-
-    let deliveries = 0;
-    let finishJob = () => {};
-    const jobCanFinish = new Promise<void>((resolve) => {
-      finishJob = resolve;
-    });
+    const cli = await rq.getRedisCLI();
+    const seen: number[] = [];
+    const empty = jest.fn(async () => {});
     baseListen<{ id: number }>({
       queueName,
-      workers: 2,
-      messageTimeoutMilliseconds: 600, // short visibility window
-      jobTimeoutMilliseconds: 0,
-      job: async () => {
-        deliveries++;
-        await jobCanFinish;
-      },
+      workers: 1,
+      queueEmptyHandler: empty,
+      job: async () => { seen.push(Date.now()); },
     });
-
-    // Should be delivered more than once because the first attempt never acks
-    // within the visibility window.
-    try {
-      await waitUntil(() => deliveries >= 2, { timeoutMs: 15000 });
-      expect(deliveries).toBeGreaterThanOrEqual(2);
-    } finally {
-      finishJob();
-    }
-    await waitUntil(async () => (await rq.metrics()).queues[0].workersRunning === 0);
+    await waitUntil(() => empty.mock.calls.length > 0);
+    const deadline = Date.now() + 200;
+    await cli.rPush(queueName + "-ack", `${deadline}|{"id":1}`);
+    await waitUntil(async () => seen.length === 1 && await cli.lLen(queueName + "-ack") === 0);
+    expect(seen[0]).toBeGreaterThan(deadline);
   });
 
   it("recovers after Redis kills the connection and cancels later retries on close", async () => {
