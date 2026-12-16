@@ -53,8 +53,9 @@ is `1`, and values below `1` are treated as `1`. With a configured limit of
 the shared FIFO for jobs without a mutex. The next available worker takes
 the next shared job. Jobs with a mutex key keep their order on the worker
 that owns the key. That worker drains its mutex queue before taking shared
-jobs. When `getMutex` is configured, the listener may hold one additional
-message while it waits for the worker that can take its key.
+jobs. The listener checks queue capacity before the next pop, including
+when `getMutex` is configured. A message waiting for a specific worker
+uses an available slot in that total.
 
 Redis reserves the message in the ACK list on pop. At job start, the worker
 renews that reservation for `messageTimeoutMilliseconds` and resets the ACK
@@ -81,12 +82,25 @@ trimming the list. During a rolling upgrade, fit `workers` and
 `maxQueuedJobsPerWorker` within the limit. Raise `ackListLimit` above `1001` only
 after all consumers of the queue are on 2.5, because 2.4 consumers still run
 `LTRIM 0 1000`. Size the limit for the sum of all
-consumers of the same queue across processes and pods, including any extra message
-held while waiting for a mutex. Use the same limit across those consumers.
+consumers of the same queue across processes and pods. Use the same limit
+across those consumers.
+Even with the default ACK limit, 2.4.1-beta can redeliver messages during
+mixed-version consumption. Its local queue can outgrow the Redis ACK list.
 
 ### Known limitations
 
+- Each process assigns mutex keys to its own workers. Multiple processes can
+  run jobs for a shared mutex key concurrently and finish them out of order.
 - After a crash, a waiting job can be recovered before a previously running job with the same mutex key.
+
+### Stress tests
+
+`yarn test:stress` starts a disposable Redis 7 container and runs scenarios B1
+through B7. Pass scenario names to select a subset. For B5, install
+`@pedidopago/redis-reliable-queue@2.4.1-beta` from GitHub Packages into a
+temporary directory and set `STRESS_LEGACY_MODULE` to that package's absolute
+path. B7 writes about 2 GB to Redis. B1 requires cross-process mutex ordering
+and reports a failure with the current process-local mutex implementation.
 
 ## Changelog
 
