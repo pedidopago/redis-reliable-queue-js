@@ -229,12 +229,13 @@ export class ReliableQueueListener<MessageType> {
           const { queueName, messageTimeoutMilliseconds } = this.params.config;
           const interval = Math.max(1, Math.min(messageTimeoutMilliseconds / 2, 2_147_483_647));
           let renewal: Promise<void> | undefined;
+          let acknowledging = false;
           const stopHeartbeat = () => {
             clearInterval(heartbeat);
             signal.removeEventListener("abort", stopHeartbeat);
           };
           const heartbeat = setInterval(() => {
-            if (renewal) return;
+            if (renewal || acknowledging) return;
             renewal = renew().then((kept) => {
               if (kept || signal.aborted) return;
               console.warn(`[${queueName}] Running job lost its ACK entry`);
@@ -245,7 +246,8 @@ export class ReliableQueueListener<MessageType> {
           }, interval);
           signal.addEventListener("abort", stopHeartbeat, { once: true });
           const acknowledge = async () => {
-            // Renewals replace the ACK entry. Remove the latest value.
+            // Prevent new renewals while waiting to remove the latest ACK entry.
+            acknowledging = true;
             await renewal;
             await ack();
           };
@@ -254,11 +256,7 @@ export class ReliableQueueListener<MessageType> {
               queueName: this.params.config.queueName,
               message: transformedMessage,
             });
-            try {
-              await this.runJob(transformedMessage);
-            } finally {
-              stopHeartbeat();
-            }
+            await this.runJob(transformedMessage);
             await acknowledge();
           } catch (e) {
             logger("Job failed", {
@@ -267,6 +265,8 @@ export class ReliableQueueListener<MessageType> {
               error: e,
             });
             await this.handleFailure(e, message, acknowledge);
+          } finally {
+            stopHeartbeat();
           }
         };
 

@@ -6,8 +6,12 @@ const heartbeatMs = 50;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 
 describe("listener heartbeat", () => {
@@ -117,5 +121,30 @@ describe("listener heartbeat", () => {
     job.resolve();
     await jest.advanceTimersByTimeAsync(0);
     expect(ack).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps renewing during a slow error handler and quiesces before ack", async () => {
+    const reporting = deferred<void>();
+    const acknowledging = deferred<void>();
+    const errorHandler = jest.fn(() => reporting.promise);
+    ack.mockReturnValue(acknowledging.promise);
+    await start(errorHandler);
+
+    const failure = new Error("job failed");
+    job.reject(failure);
+    await jest.advanceTimersByTimeAsync(3 * heartbeatMs);
+    expect(errorHandler.mock.calls).toEqual([[failure, '"message"']]);
+    expect(renew).toHaveBeenCalledTimes(4);
+    expect(ack).not.toHaveBeenCalled();
+
+    reporting.resolve();
+    await jest.advanceTimersByTimeAsync(2 * heartbeatMs);
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledTimes(4);
+
+    acknowledging.resolve();
+    await jest.advanceTimersByTimeAsync(2 * heartbeatMs);
+    expect(renew).toHaveBeenCalledTimes(4);
+    expect(jest.getTimerCount()).toBe(0);
   });
 });
