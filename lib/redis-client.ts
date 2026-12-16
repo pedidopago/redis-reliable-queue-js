@@ -34,6 +34,19 @@ export function createRedisClient(
     },
   });
 
+  if (
+    typeof cli.disconnect !== "function" ||
+    typeof cli.duplicate !== "function" ||
+    typeof cli.executeIsolated !== "function" ||
+    typeof cli.isOpen !== "boolean" ||
+    typeof cli.isReady !== "boolean" ||
+    typeof cli.once !== "function" ||
+    typeof cli.off !== "function"
+  ) {
+    console.warn("Unexpected node-redis client API. Using the standard client without connection patches.");
+    return cli;
+  }
+
   const disconnect = cli.disconnect.bind(cli);
   cli.on("connect", () => {
     handshaking = true;

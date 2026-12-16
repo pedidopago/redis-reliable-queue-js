@@ -737,18 +737,22 @@ describe("ReliableQueue (integration)", () => {
 
   it("shares the close promise while waiting for an isolated connection", async () => {
     const cli = await rq.getRedisCLI();
+    expect(Object.prototype.hasOwnProperty.call(cli, "duplicate")).toBe(true);
     const name = uniqueQueue("isolated-close");
     const control = await cli.duplicate().connect();
     let release = () => {};
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let inUse = false;
+    let isolatedPatched = false;
     const isolated = cli.executeIsolated(async (client) => {
+      isolatedPatched = Object.prototype.hasOwnProperty.call(client, "disconnect");
       await client.clientSetName(name);
       inUse = true;
       await gate;
     });
     try {
       await waitUntil(() => inUse);
+      expect(isolatedPatched).toBe(true);
       const first = rq.close();
       const second = rq.close();
       expect(first).toBe(second);
