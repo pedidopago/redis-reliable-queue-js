@@ -60,12 +60,14 @@ uses an available slot in that total.
 Redis reserves the message in the ACK list on pop. At job start, the worker
 renews that reservation for `messageTimeoutMilliseconds` and resets the ACK
 list TTL to `listExpirationInMinutes`. The reservation is renewed about
-twice per visibility window while the job runs, including when its timeout
-is longer than the visibility window or disabled. Jobs that time out within
-the visibility window get an extra second for timeout cleanup.
+twice per visibility window while the job runs and while the handler reports an
+ordinary job failure, even if the job timeout exceeds the visibility window or
+is disabled. Jobs that time out within the visibility window get an extra second
+for timeout cleanup.
 If the ACK entry is missing at job start, the worker skips the queued copy
 and logs a warning. If a running job loses its ACK, it logs a warning and
 the callback keeps running. Use the same visibility timeout across consumers.
+A renewal response lost during a connection drop can cause redelivery under at-least-once delivery.
 On startup, listeners restore only expired ACK entries. After a crash, a
 message can be retried only after its Redis visibility deadline.
 
