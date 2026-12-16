@@ -5,6 +5,7 @@ type ReliableQueueWorkerParamsDTO = {
   id: string;
   mutexKey?: string;
   eventEmitter: EventEmitter;
+  nextUnkeyedJob: () => Function | undefined;
 };
 
 export type ReliableQueueWorkerData = {
@@ -19,17 +20,20 @@ class ReliableQueueWorker {
   #isRunning = false;
   #mutexKey?: string;
   #eventEmitter: EventEmitter;
+  #nextUnkeyedJob: ReliableQueueWorkerParamsDTO["nextUnkeyedJob"];
 
   constructor(params: ReliableQueueWorkerParamsDTO) {
     this.#id = params.id;
     this.#mutexKey = params.mutexKey;
     this.#eventEmitter = params.eventEmitter;
+    this.#nextUnkeyedJob = params.nextUnkeyedJob;
   }
 
   private getJob(): Function | undefined {
     const job = this.#jobs.shift();
     if (job) return job;
-    return undefined;
+    this.#mutexKey = undefined;
+    return this.#nextUnkeyedJob();
   }
 
   run() {
@@ -38,6 +42,8 @@ class ReliableQueueWorker {
       while (true) {
         const job = this.getJob();
         if (!job) break;
+        // Moving a queued job into execution frees a queue slot.
+        this.#eventEmitter.emit("worker-progress", this.#id);
         logger("Running job", {
           workerId: this.#id,
           mutexKey: this.#mutexKey,
@@ -51,10 +57,6 @@ class ReliableQueueWorker {
         } catch (e) {
           logger("Worker job threw", { workerId: this.#id, error: e });
         }
-        // A slot just freed up: wake anyone waiting in findAvailableWorker so
-        // the listener can hand us the next job without waiting for the whole
-        // queue to drain.
-        this.#eventEmitter.emit("worker-progress", this.#id);
         await new Promise((r) => setImmediate(r));
       }
 
@@ -86,6 +88,10 @@ class ReliableQueueWorker {
     this.#jobs.push(job);
   }
 
+  discardQueuedJobs() {
+    this.#jobs.length = 0;
+  }
+
   toJSON(): ReliableQueueWorkerData {
     return {
       id: this.#id,
@@ -98,25 +104,24 @@ class ReliableQueueWorker {
 type ReliableQueueClusterParamsDTO = {
   clusterId: string;
   maxWorkers: number;
-  maxQueuedJobsPerWorker?: number;
-};
-
-type FindAvailableWorkerParamsDTO = {
-  mutexKey?: string;
+  maxQueuedJobsPerWorker: number;
 };
 
 type AddJobParamsDTO = {
   job: Function;
   mutexKey?: string;
+  signal?: AbortSignal;
 };
 
 type ReliableQueueClusterData = {
   clusterId: string;
   workers: ReliableQueueWorkerData[];
+  queuedUnkeyedJobs: number;
 };
 export class ReliableQueueCluster {
   #clusterId: string;
   #workers: ReliableQueueWorker[] = [];
+  #unkeyedJobs: Function[] = [];
   #eventEmitter: EventEmitter;
   #maxQueuedJobsPerWorker: number;
 
@@ -125,12 +130,9 @@ export class ReliableQueueCluster {
     this.#eventEmitter = new EventEmitter();
     // How many jobs a single worker may hold queued (on top of the one it is
     // running). This is the memory backpressure knob: past this point
-    // findAvailableWorker blocks instead of piling jobs in memory, which stops
+    // the listener waits for a slot instead of piling jobs in memory, which stops
     // the listener from draining the whole Redis list into the process.
-    this.#maxQueuedJobsPerWorker = Math.max(
-      1,
-      params.maxQueuedJobsPerWorker ?? 1
-    );
+    this.#maxQueuedJobsPerWorker = params.maxQueuedJobsPerWorker;
     // Waiters register one listener per wait; with many workers we can briefly
     // exceed Node's default of 10. Lift the cap to avoid a false-positive leak
     // warning (listeners are always removed after firing).
@@ -141,6 +143,7 @@ export class ReliableQueueCluster {
         new ReliableQueueWorker({
           id: i.toString(),
           eventEmitter: this.#eventEmitter,
+          nextUnkeyedJob: () => this.#unkeyedJobs.shift(),
         })
       );
     }
@@ -151,57 +154,51 @@ export class ReliableQueueCluster {
    * drained). Registering both listeners synchronously — with no await between
    * the caller's worker scan and this call — guarantees no wakeup is lost.
    */
-  private waitForWorkerSlot(): Promise<void> {
+  private waitForWorkerSlot(signal?: AbortSignal): Promise<void> {
     return new Promise<void>((resolve) => {
       const cleanup = () => {
         this.#eventEmitter.off("worker-progress", cleanup);
         this.#eventEmitter.off("worker-finished", cleanup);
+        signal?.removeEventListener("abort", cleanup);
         resolve();
       };
       this.#eventEmitter.once("worker-progress", cleanup);
       this.#eventEmitter.once("worker-finished", cleanup);
+      signal?.addEventListener("abort", cleanup, { once: true });
     });
   }
 
-  private async findAvailableWorker(
-    params: FindAvailableWorkerParamsDTO
-  ): Promise<ReliableQueueWorker> {
-    while (true) {
-      // 1) Ordering guarantee: if a worker already owns this mutex key, the
-      //    next message with the same key must go to that same worker so it is
-      //    processed serially. `undefined` is NOT a mutex key — it means "no
-      //    ordering constraint" and must never be matched here, otherwise every
-      //    mutex-less job would collapse onto worker 0.
-      if (params.mutexKey !== undefined) {
-        const workerWithMutex = this.#workers.find(
-          (worker) => worker.mutexKey === params.mutexKey
-        );
-
-        if (workerWithMutex) {
-          // Reuse it only while its in-memory queue has room; otherwise apply
-          // backpressure so we don't accumulate an unbounded number of jobs
-          // for a single hot key.
-          if (workerWithMutex.queuedJobs < this.#maxQueuedJobsPerWorker) {
-            return workerWithMutex;
-          }
-
-          await this.waitForWorkerSlot();
-          continue;
-        }
-      }
-
-      // 2) No worker owns this key: hand the job to any free worker. A worker is
-      //    free only when it is idle AND not reserved for another mutex key.
-      const availableWorker = this.#workers.find(
-        (worker) => !worker.isRunning && worker.mutexKey === undefined
+  private findAvailableWorker(mutexKey?: string): ReliableQueueWorker | undefined {
+    // Jobs sharing a mutex must wait for the worker that owns it.
+    if (mutexKey !== undefined) {
+      const workerWithMutex = this.#workers.find(
+        (worker) => worker.mutexKey === mutexKey
       );
-
-      if (availableWorker) return availableWorker;
-
-      // 3) Every worker is busy: wait for one to free up before pulling more
-      //    work into memory.
-      await this.waitForWorkerSlot();
+      if (workerWithMutex) {
+        return workerWithMutex.queuedJobs < this.#maxQueuedJobsPerWorker
+          ? workerWithMutex
+          : undefined;
+      }
     }
+
+    return this.#workers.find((worker) => !worker.isRunning);
+  }
+
+  private hasQueueSlot() {
+    const keyedJobs = this.#workers.reduce((total, worker) => total + worker.queuedJobs, 0);
+    return this.#unkeyedJobs.length + keyedJobs <
+      this.#workers.length * this.#maxQueuedJobsPerWorker;
+  }
+
+  async waitForUnkeyedWorker(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted && !this.hasQueueSlot()) {
+      await this.waitForWorkerSlot(signal);
+    }
+  }
+
+  discardQueuedJobs() {
+    this.#unkeyedJobs.length = 0;
+    for (const worker of this.#workers) worker.discardQueuedJobs();
   }
 
   async addJob(params: AddJobParamsDTO) {
@@ -210,14 +207,22 @@ export class ReliableQueueCluster {
       mutexKey: params.mutexKey,
     });
 
-    const worker = await this.findAvailableWorker({
-      mutexKey: params.mutexKey,
-    });
-
-    worker.mutexKey = params.mutexKey;
-    worker.addJob(params.job);
-    if (!worker.isRunning) {
-      worker.run();
+    while (!params.signal?.aborted) {
+      const worker = this.findAvailableWorker(params.mutexKey);
+      if (params.mutexKey === undefined && (worker || this.hasQueueSlot())) {
+        this.#unkeyedJobs.push(params.job);
+        worker?.run();
+        return;
+      }
+      if (worker && (!worker.isRunning || this.hasQueueSlot())) {
+        worker.addJob(params.job);
+        if (!worker.isRunning) {
+          worker.mutexKey = params.mutexKey;
+          worker.run();
+        }
+        return;
+      }
+      await this.waitForWorkerSlot(params.signal);
     }
   }
 
@@ -229,6 +234,7 @@ export class ReliableQueueCluster {
     return {
       clusterId: this.#clusterId,
       workers: this.#workers.map((worker) => worker.toJSON()),
+      queuedUnkeyedJobs: this.#unkeyedJobs.length,
     };
   }
 }

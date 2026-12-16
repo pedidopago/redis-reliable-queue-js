@@ -1,8 +1,9 @@
-import { createClient, RedisClientType } from "redis";
-import { luaScript } from "./lua-script";
+import { RedisClientType } from "redis";
+import { createRedisClient, forceRedisDisconnect } from "./redis-client";
+import { luaScript, renewAck } from "./lua-script";
 import { setTimeout } from "timers/promises";
 import { ReliableQueueCluster } from "./worker";
-import { ReliableQueueListener } from "./listener";
+import { JOB_TIMEOUT_CLEANUP_MS, ReliableQueueListener } from "./listener";
 import { logger } from "./logger";
 import {
   CreateReliableQueueDTO,
@@ -12,28 +13,56 @@ import {
   PushMessageParamsDTO,
 } from "./types";
 
+export { JobTimeoutError } from "./listener";
+
+const restoreAck = `
+  local entries = redis.call("LRANGE", KEYS[2], 0, -1)
+  local now = tonumber(ARGV[1])
+  for i = #entries, 1, -1 do
+    local entry = entries[i]
+    local separator = string.find(entry, "|", 1, true)
+    local expires = separator and tonumber(string.sub(entry, 1, separator - 1))
+    if expires and expires < now then
+      redis.call(ARGV[2], KEYS[1], string.sub(entry, separator + 1))
+      redis.call("LREM", KEYS[2], -1, entry)
+    end
+  end
+`;
+
 export class ReliableQueue {
-  #redisCli!: RedisClientType<any, any, any>;
+  #redisCli?: RedisClientType<any, any, any>;
+  #redisConnecting?: Promise<unknown>;
+  #closed = false;
+  #closing?: Promise<void>;
   #ackSuffix = "-ack";
   #listeners: Map<string, ReliableQueueListener<any>> = new Map<
     string,
     ReliableQueueListener<any>
   >();
   #listExpirationInMinutes: number;
+  #ackListLimit: number;
 
   private async redisCliRef(): Promise<RedisClientType<any, any, any>> {
-    if (this.#redisCli) return this.#redisCli;
+    if (this.#closed) throw new Error("ReliableQueue is closed");
 
-    const cli = createClient({
+    if (!this.#redisConnecting && !this.#redisCli?.isOpen) {
+      const cli = this.createRedisClient();
+      this.#redisCli = cli;
+      this.#redisConnecting = cli.connect().finally(() => {
+        this.#redisConnecting = undefined;
+      });
+    }
+    await this.#redisConnecting;
+    if (this.#closed) throw new Error("ReliableQueue is closed");
+    if (!this.#redisCli?.isOpen) throw new Error("Redis client is not open");
+    return this.#redisCli;
+  }
+
+  private createRedisClient() {
+    const cli = createRedisClient({
       url: this.config.url,
       password: this.config.password,
-      socket: {
-        connectTimeout: 1000,
-        reconnectStrategy(retries, cause) {
-          logger("Redis reconnecting", { retries, cause });
-          return Math.min(retries * 50, 10000);
-        },
-      },
+      socket: { connectTimeout: 1000 },
     });
 
     cli.on("connect", () => {
@@ -60,14 +89,14 @@ export class ReliableQueue {
       logger("Redis closed");
     });
 
-    await cli.connect();
-
-    this.#redisCli = cli;
-
     return cli;
   }
 
   constructor(private readonly config: CreateReliableQueueDTO) {
+    this.#ackListLimit = config.ackListLimit ?? 1000;
+    if (!Number.isSafeInteger(this.#ackListLimit) || this.#ackListLimit < 1) {
+      throw new Error("ackListLimit must be a positive safe integer");
+    }
     this.#listExpirationInMinutes = Number(
       (config.listExpirationInMinutes * 60).toFixed()
     );
@@ -75,34 +104,24 @@ export class ReliableQueue {
 
   private async moveAckToPrimaryQueue(queueName: string) {
     const cli = await this.redisCliRef();
-    const ackList = queueName + this.#ackSuffix;
-
-    const length = await cli.lLen(ackList);
-    const charToSplit = "|";
-
-    for (let i = length - 1; i !== -1; i--) {
-      const cliForItem = await this.redisCliRef();
-      const item = await cliForItem.lIndex(ackList, i);
-
-      if (!item) break;
-
-      const splitIndex = item.indexOf(charToSplit);
-      const message = item.slice(splitIndex + 1);
-      const pushCommand = this.config.leftPush ? "rPush" : "lPush";
-
-      await cli[pushCommand](queueName, message);
-      await cli.lRem(ackList, 1, item);
-    }
+    await cli.eval(restoreAck, {
+      keys: [queueName, queueName + this.#ackSuffix],
+      arguments: [Date.now().toString(), this.config.leftPush ? "RPUSH" : "LPUSH"],
+    });
   }
 
   private async *popMessage(
-    params: ListenParamsDTO<any>
+    params: ListenParamsDTO<any>,
+    signal: AbortSignal
   ): AsyncGenerator<PopMessageResponseDTO> {
     const { queueName } = params;
 
     const ackList = params.queueName + this.#ackSuffix;
 
-    while (true) {
+    const cli = await this.redisCliRef();
+    while (!signal.aborted) {
+      if (!cli.isReady) throw new Error("Redis client is not ready");
+
       // These timestamps MUST be recomputed on every iteration. If hoisted out
       // of the loop they freeze at process start, so `now` never advances and
       // the message-timeout window never moves — which makes the Lua ACK
@@ -113,7 +132,6 @@ export class ReliableQueue {
         nowInMilliseconds + params.messageTimeoutMilliseconds
       ).toFixed();
 
-      const cli = await this.redisCliRef();
       const popCommand = this.config.leftPush ? "rpop" : "lpop";
       const ackListExpireTime = this.#listExpirationInMinutes.toString();
 
@@ -125,16 +143,33 @@ export class ReliableQueue {
           expireTime,
           ackListExpireTime,
           popCommand,
-          "1000",
+          this.#ackListLimit.toString(),
         ],
       });
 
       if (result) {
+        const message = String(result);
+        const jobTimeout = params.jobTimeoutMilliseconds ?? params.messageTimeoutMilliseconds;
+        const cleanupMargin = jobTimeout > 0 && jobTimeout <= params.messageTimeoutMilliseconds
+          ? JOB_TIMEOUT_CLEANUP_MS
+          : 0;
+        let ackEntry = expireTime + "|" + message;
         yield {
-          message: String(result),
+          message,
+          renew: async () => {
+            const expiresAt = (
+              Date.now() + params.messageTimeoutMilliseconds + cleanupMargin
+            ).toFixed();
+            const renewed = await cli.eval(renewAck, {
+              keys: [ackList],
+              arguments: [ackEntry, expiresAt + "|" + message, ackListExpireTime],
+            });
+            if (typeof renewed !== "string") return false;
+            ackEntry = renewed;
+            return true;
+          },
           ack: async () => {
-            const arkMessage = expireTime + "|" + String(result);
-            await cli.lRem(ackList, 1, arkMessage);
+            await cli.lRem(ackList, 1, ackEntry);
           },
           isEmpty: false,
         };
@@ -145,6 +180,7 @@ export class ReliableQueue {
       yield {
         isEmpty: true,
         message: "",
+        renew: async () => false,
         ack: async () => {},
       };
     }
@@ -156,7 +192,7 @@ export class ReliableQueue {
 
     const metrics: MetricsDTO = {
       redis: {
-        connected: this.#redisCli.isOpen,
+        connected: cli.isOpen,
       },
       queues: [],
     };
@@ -165,7 +201,7 @@ export class ReliableQueue {
       const size = await cli.lLen(queueName);
       const ackList = queueName + this.#ackSuffix;
       const waitingAck = await cli.lLen(ackList);
-      const workers = listener.cluster.toJSON().workers;
+      const { workers, queuedUnkeyedJobs } = listener.cluster.toJSON();
       const runningWorkers = workers.filter((w) => w.isRunning);
 
       metrics.queues.push({
@@ -174,7 +210,9 @@ export class ReliableQueue {
         workers: runningWorkers,
         workersRunning: runningWorkers.length,
         workersLength: workers.length,
+        queuedUnkeyedJobs,
         waitingAck,
+        ...listener.health,
       });
     }
 
@@ -197,8 +235,20 @@ export class ReliableQueue {
   }
 
   listen<MessageType>(params: ListenParamsDTO<MessageType>): void {
+    if (this.#closed) throw new Error("ReliableQueue is closed");
     if (this.#listeners.has(params.queueName)) {
       throw new Error(`Already listening ${params.queueName}`);
+    }
+
+    const maxQueuedJobsPerWorker = Math.max(
+      1,
+      Math.ceil(params.maxQueuedJobsPerWorker ?? 1)
+    );
+    if (Math.ceil(params.workers) * (1 + maxQueuedJobsPerWorker) > this.#ackListLimit) {
+      throw new Error(
+        `Queue "${params.queueName}": workers * (1 + maxQueuedJobsPerWorker) ` +
+          `must not exceed the Redis ACK list limit of ${this.#ackListLimit}`
+      );
     }
 
     logger(`Listening ${params.queueName}`);
@@ -206,7 +256,7 @@ export class ReliableQueue {
     const cluster = new ReliableQueueCluster({
       clusterId: params.queueName,
       maxWorkers: params.workers,
-      maxQueuedJobsPerWorker: params.maxQueuedJobsPerWorker,
+      maxQueuedJobsPerWorker,
     });
 
     logger(`Starting ${params.workers} workers for ${params.queueName}`);
@@ -215,7 +265,7 @@ export class ReliableQueue {
     const listener = new ReliableQueueListener<MessageType>({
       cluster,
       config: params,
-      messagePopper: this.popMessage(params),
+      messagePopper: (signal) => this.popMessage(params, signal),
       onInit: async () => {
         logger(`Listener initialized for ${params.queueName}`);
         await this.moveAckToPrimaryQueue(params.queueName);
@@ -231,7 +281,9 @@ export class ReliableQueue {
 
     logger(`Listening ${params.queueName}`);
 
-    listener.listen();
+    void listener.listen().catch((error) => {
+      listener.logError("Listener supervisor failed", error);
+    });
   }
 
   async getLock(params: { key: string; expireTimeSeconds: number }) {
@@ -256,8 +308,29 @@ export class ReliableQueue {
     await cli.del(params.key);
   }
 
-  async close() {
-    const cli = await this.redisCliRef();
-    await cli.disconnect();
+  close() {
+    this.#closed = true;
+    return (this.#closing ??= this.disconnectRedis());
+  }
+
+  private async disconnectRedis() {
+    for (const listener of this.#listeners.values()) listener.stop();
+    const cli = this.#redisCli;
+    const connecting = this.#redisConnecting;
+    const deadline = new AbortController();
+    try {
+      await Promise.race([
+        Promise.all([
+          cli?.isOpen ? cli.disconnect() : undefined,
+          connecting?.catch(() => {}),
+        ]),
+        setTimeout(5000, undefined, { signal: deadline.signal }).then(() => {
+          if (cli) forceRedisDisconnect(cli);
+          logger("Redis close exceeded 5000 ms");
+        }),
+      ]);
+    } finally {
+      deadline.abort();
+    }
   }
 }

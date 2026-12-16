@@ -5,6 +5,8 @@ export type CreateReliableQueueDTO = {
   leftPush: boolean;
   password?: string;
   listExpirationInMinutes: number;
+  /** Maximum number of ACK entries per Redis queue. Defaults to 1000. */
+  ackListLimit?: number;
 };
 
 export type PushMessageParamsDTO = {
@@ -15,11 +17,13 @@ export type PushMessageParamsDTO = {
 export type PopMessageResponseDTO = {
   message: string;
   ack: () => Promise<void>;
+  renew: () => Promise<boolean>;
   isEmpty: boolean;
 };
 
-type ListenJobParamsDTO<MessageType> = {
+export type ListenJobParamsDTO<MessageType> = {
   message: MessageType;
+  signal: AbortSignal;
 };
 
 export type ListenParamsDTO<MessageType> = {
@@ -35,12 +39,14 @@ export type ListenParamsDTO<MessageType> = {
   emptyQueueTimeoutMilliseconds: number;
   queueListenDebounceMilliseconds?: number;
   messageTimeoutMilliseconds: number;
+  /** Defaults to messageTimeoutMilliseconds. Use 0 to disable. */
+  jobTimeoutMilliseconds?: number;
   job: (params: ListenJobParamsDTO<MessageType>) => Promise<void>;
   errorHandler: (error: Error, message: string) => Promise<void>;
   transform?: (message: string) => Promise<MessageType>;
   validate?: (message: MessageType) => Promise<boolean>;
   queueEmptyHandler?: () => Promise<void>;
-  getMutex?: (message: MessageType) => string | Promise<string>;
+  getMutex?: (message: MessageType) => string | undefined | Promise<string | undefined>;
 };
 
 export type MetricsQueueDTO = {
@@ -49,7 +55,13 @@ export type MetricsQueueDTO = {
   workers: ReliableQueueWorkerData[];
   workersRunning: number;
   workersLength: number;
+  queuedUnkeyedJobs?: number;
   waitingAck: number;
+  /** Epoch milliseconds of the last successful pop, including empty polls. */
+  lastPopAt?: number;
+  /** True while the listener is running outside restart backoff. */
+  listenerAlive?: boolean;
+  restarts?: number;
 };
 
 export type MetricsDTO = {
