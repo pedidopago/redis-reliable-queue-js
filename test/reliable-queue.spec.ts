@@ -769,6 +769,36 @@ describe("ReliableQueue (integration)", () => {
     }
   });
 
+  it("closes the Redis socket at the deadline when AUTH has no reply", async () => {
+    let accepted: net.Socket | undefined;
+    const server = net.createServer((socket) => { accepted = socket; });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as net.AddressInfo;
+    const stalled = new ReliableQueue({
+      ...redisConfig,
+      url: `redis://127.0.0.1:${port}`,
+      password: "fake-password",
+    });
+    const auth = new Promise<string>((resolve) => {
+      server.once("connection", (socket) => {
+        socket.once("data", (data) => resolve(data.toString()));
+      });
+    });
+    const connecting = stalled.getRedisCLI().catch((error: unknown) => error);
+    try {
+      expect(await auth).toMatch(/AUTH/i);
+      const started = Date.now();
+      await stalled.close();
+      expect(Date.now() - started).toBeLessThan(6500);
+      await waitUntil(() => accepted?.destroyed === true, { timeoutMs: 1000 });
+      expect(await connecting).toBeInstanceOf(Error);
+    } finally {
+      accepted?.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await stalled.close();
+    }
+  });
+
   it("retries startup without duplicating transfers or moving unexpired ACKs", async () => {
     const queueName = uniqueQueue("retry-startup");
     const cli = await rq.getRedisCLI();

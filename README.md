@@ -87,7 +87,6 @@ held while waiting for a mutex. Use the same limit across those consumers.
 ### Known limitations
 
 - After a crash, a waiting job can be recovered before a previously running job with the same mutex key.
-- `close()` can remain pending if Redis accepts the TCP connection and never responds to `AUTH`.
 
 ## Changelog
 
@@ -97,8 +96,9 @@ held while waiting for a mutex. Use the same limit across those consumers.
   from 1 to 30 seconds and resets after a successful poll. Call `await rq.close()`
   to stop polling, cancel pending restarts, and discard jobs still waiting in
   worker queues. Their ACK entries stay in Redis for the next listener to recover.
-  Concurrent calls share the same promise and wait for Redis connections,
-  including the isolated pool, to close. If a caller manually disconnects the
+  Concurrent calls share the same promise and give Redis connections, including
+  the isolated pool, up to five seconds to close. At the deadline the queue closes
+  its main socket even during `AUTH`. If a caller manually disconnects the
   Redis client while the queue is open, subsequent operations share a replacement
   connection.
 - A running job times out after `jobTimeoutMilliseconds`, which defaults to

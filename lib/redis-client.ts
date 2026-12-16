@@ -1,10 +1,18 @@
 import { createClient } from "redis";
 import { logger } from "./logger";
 
+const forceDisconnect = new WeakMap<object, () => void>();
+
+export function forceRedisDisconnect(cli: object) {
+  forceDisconnect.get(cli)?.();
+}
+
 export function createRedisClient(
   options: NonNullable<Parameters<typeof createClient>[0]>
 ): ReturnType<typeof createClient> {
   let disconnectAfterAttempt: (() => void) | undefined;
+  let forcingClose = false;
+  let handshaking = false;
   const existingStrategy = options.socket?.reconnectStrategy;
   const cli = createClient({
     ...options,
@@ -17,6 +25,7 @@ export function createRedisClient(
           disconnectAfterAttempt();
           return false;
         }
+        if (forcingClose) return false;
         if (typeof existingStrategy === "function") return existingStrategy(retries, cause);
         if (existingStrategy !== undefined) return existingStrategy;
         logger("Redis reconnecting", { retries, cause });
@@ -26,6 +35,18 @@ export function createRedisClient(
   });
 
   const disconnect = cli.disconnect.bind(cli);
+  cli.on("connect", () => {
+    handshaking = true;
+    // At this point node-redis is registering the handshake commands.
+    if (forcingClose) queueMicrotask(() => disconnectAfterAttempt?.());
+  });
+  cli.on("ready", () => { handshaking = false; });
+  cli.on("reconnecting", () => { handshaking = false; });
+  forceDisconnect.set(cli, () => {
+    forcingClose = true;
+    if (handshaking) disconnectAfterAttempt?.();
+  });
+
   let pendingDisconnect: Promise<void> | undefined;
   cli.disconnect = () => {
     if (pendingDisconnect) return pendingDisconnect;

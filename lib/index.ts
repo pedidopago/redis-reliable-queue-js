@@ -1,5 +1,5 @@
 import { RedisClientType } from "redis";
-import { createRedisClient } from "./redis-client";
+import { createRedisClient, forceRedisDisconnect } from "./redis-client";
 import { luaScript, renewAck } from "./lua-script";
 import { setTimeout } from "timers/promises";
 import { ReliableQueueCluster } from "./worker";
@@ -315,9 +315,22 @@ export class ReliableQueue {
 
   private async disconnectRedis() {
     for (const listener of this.#listeners.values()) listener.stop();
+    const cli = this.#redisCli;
     const connecting = this.#redisConnecting;
-    if (this.#redisCli?.isOpen) await this.#redisCli.disconnect();
-    // A failed initial connection is also observed by its original callers.
-    await connecting?.catch(() => {});
+    const deadline = new AbortController();
+    try {
+      await Promise.race([
+        Promise.all([
+          cli?.isOpen ? cli.disconnect() : undefined,
+          connecting?.catch(() => {}),
+        ]),
+        setTimeout(5000, undefined, { signal: deadline.signal }).then(() => {
+          if (cli) forceRedisDisconnect(cli);
+          logger("Redis close exceeded 5000 ms");
+        }),
+      ]);
+    } finally {
+      deadline.abort();
+    }
   }
 }
