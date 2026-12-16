@@ -429,6 +429,34 @@ describe("ReliableQueue (integration)", () => {
     expect(await cli.lRange(ackList, 0, -1)).toEqual([existing[1]]);
   });
 
+  it.each([0, 1500])("keeps a long job reserved across listeners (job timeout: %s)", async (jobTimeoutMilliseconds) => {
+    const queueName = uniqueQueue("heartbeat");
+    const other = new ReliableQueue(redisConfig);
+    const cli = await rq.getRedisCLI();
+    const job = jest.fn(async () => { await sleep(750); });
+    const duplicate = jest.fn(async () => {});
+    const config = {
+      queueName,
+      workers: 1,
+      messageTimeoutMilliseconds: 250,
+      emptyQueueTimeoutMilliseconds: 10,
+      jobTimeoutMilliseconds,
+      errorHandler: jest.fn(async () => {}),
+    };
+    try {
+      await pushAll(queueName, [1]);
+      rq.listen({ ...config, job });
+      await waitUntil(() => job.mock.calls.length === 1);
+      other.listen({ ...config, job: duplicate });
+      await waitUntil(async () => await cli.lLen(queueName + "-ack") === 0);
+      expect(job).toHaveBeenCalledTimes(1);
+      expect(duplicate).not.toHaveBeenCalled();
+      expect(config.errorHandler).not.toHaveBeenCalled();
+    } finally {
+      await other.close();
+    }
+  });
+
   it("discards jobs still queued at close and recovers them from Redis", async () => {
     const queueName = uniqueQueue("close-with-queued-job");
     const ackList = queueName + "-ack";

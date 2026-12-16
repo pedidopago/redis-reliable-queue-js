@@ -149,12 +149,16 @@ export class ReliableQueue {
 
       if (result) {
         const message = String(result);
+        const jobTimeout = params.jobTimeoutMilliseconds ?? params.messageTimeoutMilliseconds;
+        const cleanupMargin = jobTimeout > 0 && jobTimeout <= params.messageTimeoutMilliseconds
+          ? JOB_TIMEOUT_CLEANUP_MS
+          : 0;
         let ackEntry = expireTime + "|" + message;
         yield {
           message,
           renew: async () => {
             const expiresAt = (
-              Date.now() + params.messageTimeoutMilliseconds + JOB_TIMEOUT_CLEANUP_MS
+              Date.now() + params.messageTimeoutMilliseconds + cleanupMargin
             ).toFixed();
             const renewed = await cli.eval(renewAck, {
               keys: [ackList],

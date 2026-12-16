@@ -57,10 +57,14 @@ jobs. When `getMutex` is configured, the listener may hold one additional
 message while it waits for the worker that can take its key.
 
 Redis reserves the message in the ACK list on pop. At job start, the worker
-renews that reservation for `messageTimeoutMilliseconds` plus one second for
-timeout cleanup and resets the ACK list TTL to `listExpirationInMinutes`.
-If the ACK entry is missing, the worker skips its queued copy and logs a
-warning. Use the same visibility timeout across consumers of a queue.
+renews that reservation for `messageTimeoutMilliseconds` and resets the ACK
+list TTL to `listExpirationInMinutes`. The reservation is renewed about
+twice per visibility window while the job runs, including when its timeout
+is longer than the visibility window or disabled. Jobs that time out within
+the visibility window get an extra second for timeout cleanup.
+If the ACK entry is missing at job start, the worker skips the queued copy
+and logs a warning. If a running job loses its ACK, it logs a warning and
+the callback keeps running. Use the same visibility timeout across consumers.
 On startup, listeners restore only expired ACK entries. After a crash, a
 message can be retried only after its Redis visibility deadline.
 
@@ -98,11 +102,11 @@ held while waiting for a mutex. Use the same limit across those consumers.
   Redis client while the queue is open, subsequent operations share a replacement
   connection.
 - A running job times out after `jobTimeoutMilliseconds`, which defaults to
-  `messageTimeoutMilliseconds`. Set it to `0` to disable the job timeout and
-  keep Redis visibility-timeout redelivery. On timeout, the library aborts the
+  `messageTimeoutMilliseconds`. Set it to `0` to disable the job timeout.
+  On timeout, the library aborts the
   job's `signal`, reports a `JobTimeoutError` to `errorHandler`, then attempts
   ACK and releases the worker. Pass `signal` to abort-aware I/O for cooperative
-  cancellation. The Redis visibility window is renewed at job start. Long job
+  cancellation. The Redis visibility window is renewed during execution. Long job
   timeouts are scheduled in stages up to the configured deadline.
   If the error handler or ACK remains pending, the worker is released after a
   one-second cleanup window. The mutex ordering guarantee applies until the

@@ -2,6 +2,7 @@ import { logger } from "./logger";
 import { ListenParamsDTO, PopMessageResponseDTO } from "./types";
 import { ReliableQueueCluster } from "./worker";
 import { setTimeout as sleep } from "timers/promises";
+import { setMaxListeners } from "events";
 
 export const JOB_TIMEOUT_CLEANUP_MS = 1000;
 
@@ -28,7 +29,9 @@ export class ReliableQueueListener<MessageType> {
 
   constructor(
     private readonly params: ReliableQueueListenerParamsDTO<MessageType>
-  ) {}
+  ) {
+    setMaxListeners(0, this.controller.signal);
+  }
 
   get cluster() {
     return this.params.cluster;
@@ -223,20 +226,47 @@ export class ReliableQueueListener<MessageType> {
             console.warn(`[${queueName}] ${reason}`);
             return;
           }
+          const { queueName, messageTimeoutMilliseconds } = this.params.config;
+          const interval = Math.max(1, Math.min(messageTimeoutMilliseconds / 2, 2_147_483_647));
+          let renewal: Promise<void> | undefined;
+          const stopHeartbeat = () => {
+            clearInterval(heartbeat);
+            signal.removeEventListener("abort", stopHeartbeat);
+          };
+          const heartbeat = setInterval(() => {
+            if (renewal) return;
+            renewal = renew().then((kept) => {
+              if (kept || signal.aborted) return;
+              console.warn(`[${queueName}] Running job lost its ACK entry`);
+              stopHeartbeat();
+            }).catch((error: unknown) => {
+              if (!signal.aborted) this.logError("Message visibility renewal failed", error);
+            }).finally(() => { renewal = undefined; });
+          }, interval);
+          signal.addEventListener("abort", stopHeartbeat, { once: true });
+          const acknowledge = async () => {
+            // Renewals replace the ACK entry. Remove the latest value.
+            await renewal;
+            await ack();
+          };
           try {
             logger("Job started", {
               queueName: this.params.config.queueName,
               message: transformedMessage,
             });
-            await this.runJob(transformedMessage);
-            await ack();
+            try {
+              await this.runJob(transformedMessage);
+            } finally {
+              stopHeartbeat();
+            }
+            await acknowledge();
           } catch (e) {
             logger("Job failed", {
               queueName: this.params.config.queueName,
               message: transformedMessage,
               error: e,
             });
-            await this.handleFailure(e, message, ack);
+            await this.handleFailure(e, message, acknowledge);
           }
         };
 
