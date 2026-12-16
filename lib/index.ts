@@ -16,9 +16,16 @@ import {
 export { JobTimeoutError } from "./listener";
 
 const restoreAck = `
-  if redis.call("LINDEX", KEYS[2], ARGV[1]) == ARGV[2] then
-    redis.call(ARGV[3], KEYS[1], ARGV[4])
-    redis.call("LREM", KEYS[2], 1, ARGV[2])
+  local entries = redis.call("LRANGE", KEYS[2], 0, -1)
+  local now = tonumber(ARGV[1])
+  for i = #entries, 1, -1 do
+    local entry = entries[i]
+    local separator = string.find(entry, "|", 1, true)
+    local expires = separator and tonumber(string.sub(entry, 1, separator - 1))
+    if expires and expires < now then
+      redis.call(ARGV[2], KEYS[1], string.sub(entry, separator + 1))
+      redis.call("LREM", KEYS[2], -1, entry)
+    end
   end
 `;
 
@@ -97,25 +104,10 @@ export class ReliableQueue {
 
   private async moveAckToPrimaryQueue(queueName: string) {
     const cli = await this.redisCliRef();
-    const ackList = queueName + this.#ackSuffix;
-
-    const length = await cli.lLen(ackList);
-    const charToSplit = "|";
-
-    for (let i = length - 1; i !== -1; i--) {
-      const item = await cli.lIndex(ackList, i);
-
-      if (!item) break;
-
-      const splitIndex = item.indexOf(charToSplit);
-      const message = item.slice(splitIndex + 1);
-      const pushCommand = this.config.leftPush ? "rPush" : "lPush";
-
-      await cli.eval(restoreAck, {
-        keys: [queueName, ackList],
-        arguments: [i.toString(), item, pushCommand, message],
-      });
-    }
+    await cli.eval(restoreAck, {
+      keys: [queueName, queueName + this.#ackSuffix],
+      arguments: [Date.now().toString(), this.config.leftPush ? "RPUSH" : "LPUSH"],
+    });
   }
 
   private async *popMessage(

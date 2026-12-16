@@ -61,6 +61,8 @@ renews that reservation for `messageTimeoutMilliseconds` plus one second for
 timeout cleanup and resets the ACK list TTL to `listExpirationInMinutes`.
 If the ACK entry is missing, the worker skips its queued copy and logs a
 warning. Use the same visibility timeout across consumers of a queue.
+On startup, listeners restore only expired ACK entries. After a crash, a
+message can be retried only after its Redis visibility deadline.
 
 Set `ackListLimit` on the `ReliableQueue` constructor to configure the Redis
 ACK list limit. It defaults to `1000`. A full ACK list pauses pops from the

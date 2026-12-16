@@ -441,6 +441,7 @@ describe("ReliableQueue (integration)", () => {
       baseListen<{ id: number }>({
         queueName,
         workers: 1,
+        messageTimeoutMilliseconds: 200,
         job: async ({ message }) => {
           started.push(message.id);
           if (message.id === 1) await firstJob;
@@ -740,17 +741,19 @@ describe("ReliableQueue (integration)", () => {
     }
   });
 
-  it("retries startup when an ACK read fails and a transfer reply is lost", async () => {
+  it("retries startup without duplicating transfers or moving unexpired ACKs", async () => {
     const queueName = uniqueQueue("retry-startup");
     const cli = await rq.getRedisCLI();
     await pushAll(queueName, [{ id: 2 }]);
-    await cli.rPush(queueName + "-ack", `${Date.now() + 60_000}|{"id":1}`);
-    const read = jest.spyOn(cli, "lLen").mockRejectedValueOnce(new Error("scan failed"));
+    await cli.rPush(queueName + "-ack", `${Date.now() - 1}|{"id":1}`);
+    const liveEntry = `${Date.now() + 60_000}|{"id":3}`;
+    await cli.lPush(queueName + "-ack", liveEntry);
     const evalCommand = cli.eval.bind(cli);
-    const write = jest.spyOn(cli, "eval").mockImplementationOnce(async (...args) => {
-      await evalCommand(...args);
-      throw new Error("transfer reply lost");
-    });
+    const write = jest.spyOn(cli, "eval").mockRejectedValueOnce(new Error("scan failed"))
+      .mockImplementationOnce(async (...args) => {
+        await evalCommand(...args);
+        throw new Error("transfer reply lost");
+      });
     const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
     const seen: number[] = [];
 
@@ -763,9 +766,9 @@ describe("ReliableQueue (integration)", () => {
       await waitUntil(() => seen.length === 2, { timeoutMs: 5000 });
       expect(seen).toEqual([1, 2]);
       expect(errorLog).toHaveBeenCalledTimes(2);
-      await waitUntil(async () => (await rq.metrics()).queues[0].waitingAck === 0);
+      await waitUntil(async () => (await rq.metrics()).queues[0].waitingAck === 1);
+      expect(await cli.lRange(queueName + "-ack", 0, -1)).toEqual([liveEntry]);
     } finally {
-      read.mockRestore();
       write.mockRestore();
       errorLog.mockRestore();
     }
